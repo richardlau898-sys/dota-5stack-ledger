@@ -11,6 +11,7 @@ Dota 2 阵容选择诊断 (BP & Combo 算账) + 分阶段个人/团队深度评�
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from dota_constants_zh import ACTIVE_SAVE_ITEMS_ZH, HEROES_ZH, get_held_active_save_items
@@ -23,6 +24,21 @@ from hero_profiles_126 import (
 
 _REPO_ROOT = Path(__file__).resolve().parent
 _HERO_STATS_CACHE: Optional[Dict[int, Dict[str, Any]]] = None
+_SQUAD_HERO_POOL_CACHE: Dict[str, Any] = {
+    "key": None,
+    "ts": 0.0,
+    "ttl": 300.0,
+    "pool": None,
+    "against": None,
+}
+
+
+def clear_squad_hero_pool_cache() -> None:
+    """清空车队英雄池与交手统计的内存缓存（供测试或显式刷新使用）。"""
+    _SQUAD_HERO_POOL_CACHE["key"] = None
+    _SQUAD_HERO_POOL_CACHE["ts"] = 0.0
+    _SQUAD_HERO_POOL_CACHE["pool"] = None
+    _SQUAD_HERO_POOL_CACHE["against"] = None
 
 
 def load_hero_stats_by_id(hs_path: Optional[Path] = None) -> Dict[int, Dict[str, Any]]:
@@ -49,21 +65,48 @@ def load_hero_stats_by_id(hs_path: Optional[Path] = None) -> Dict[int, Dict[str,
     return by_id
 
 
-def load_squad_hero_pool_and_against_stats() -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
+def load_squad_hero_pool_and_against_stats(
+    use_cache: bool = True,
+) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    R3-5: 聚合车队真实英雄池与交手记录（绝不读取已从 Vercel 包排除的原始录像 JSON）：
+    R3-5 / T3-12: 聚合车队真实英雄池与交手记录（绝不扫描磁盘上的其他比赛报告或原始录像）：
     1) 优先从 cloud_fetch_player_matches 读取全量历史对局英雄池（标注「车队全量对局」）
-    2) 若全量表为空，则从已生成的 match_*.json 报告汇总我方英雄池（标注「已复盘对局」）与敌方英雄交手记录
-    3) 若本地存在 .cache/player_heroes_against.json 则加载交手记录
+    2) 若本地存在 .cache/player_heroes_against.json 则加载交手记录
+    3) 若英雄池或交手记录为空，则从 Supabase 的 match_players 表汇总一次并缓存（TTL 300s）
     """
     import cloud_store
     import dota_analyst
+
+    cfg = cloud_store.get_cloud_config()
+    against_cache_path = _REPO_ROOT / ".cache" / "player_heroes_against.json"
+    roster_path = _REPO_ROOT / "roster.json"
+    against_mtime = against_cache_path.stat().st_mtime_ns if against_cache_path.exists() else None
+    roster_mtime = roster_path.stat().st_mtime_ns if roster_path.exists() else None
+    cache_key = (
+        str(cfg.get("supabase_url") or ""),
+        id(cloud_store.cloud_fetch_player_matches),
+        id(cloud_store.cloud_fetch_match_players),
+        against_mtime,
+        roster_mtime,
+    )
+    now_ts = time.time()
+    if (
+        use_cache
+        and _SQUAD_HERO_POOL_CACHE.get("key") == cache_key
+        and _SQUAD_HERO_POOL_CACHE.get("pool") is not None
+        and (now_ts - float(_SQUAD_HERO_POOL_CACHE.get("ts") or 0.0)) < float(_SQUAD_HERO_POOL_CACHE.get("ttl") or 300.0)
+    ):
+        return (
+            dict(_SQUAD_HERO_POOL_CACHE["pool"]),
+            list(_SQUAD_HERO_POOL_CACHE["against"] or []),
+        )
 
     roster_ids = sorted({
         int(aid)
         for m in dota_analyst.iter_roster_accounts(dota_analyst.load_roster())
         for aid in m["account_ids"]
     })
+    roster_id_set = set(roster_ids)
 
     squad_pool: Dict[int, Dict[str, Any]] = {}
     against_map: Dict[int, Dict[str, int]] = {}
@@ -92,7 +135,6 @@ def load_squad_hero_pool_and_against_stats() -> Tuple[Dict[int, Dict[str, Any]],
                 sp["wins"] += 1
 
     # 2. 若存在 against 缓存快照则读取
-    against_cache_path = _REPO_ROOT / ".cache" / "player_heroes_against.json"
     if against_cache_path.exists():
         try:
             raw_ag = json.loads(against_cache_path.read_text(encoding="utf-8"))
@@ -121,32 +163,34 @@ def load_squad_hero_pool_and_against_stats() -> Tuple[Dict[int, Dict[str, Any]],
         except Exception:
             pass
 
-    # 3. 从打包在部署环境内的 match_*.json（以及 /tmp/dota_reports/match_*.json）汇总已复盘对局英雄池与敌方交手记录
+    # 3. T3-12: 从 Supabase match_players 表汇总已复盘对局英雄池与敌方交手记录（绝不读其他比赛的磁盘报告）
     if not squad_pool or not against_map:
         need_pool = not bool(squad_pool)
         need_against = not bool(against_map)
-        import cloud_store
+        mp_rows = cloud_store.cloud_fetch_match_players(limit=5000)
+        if mp_rows:
+            by_match: Dict[int, List[Dict[str, Any]]] = {}
+            for r in mp_rows:
+                if not isinstance(r, dict) or not r.get("match_id"):
+                    continue
+                by_match.setdefault(int(r["match_id"]), []).append(r)
 
-        seen_mids = set()
-        for scan_dir in (cloud_store.get_tmp_reports_dir(), _REPO_ROOT / "reports"):
-            if not scan_dir.exists():
-                continue
-            for rep_p in sorted(scan_dir.glob("match_*.json")):
-                try:
-                    rep = json.loads(rep_p.read_text(encoding="utf-8"))
-                except Exception:
+            for m_rows in by_match.values():
+                side_roster_cnt = {"radiant": 0, "dire": 0}
+                for r in m_rows:
+                    s_key = str(r.get("side") or "").lower()
+                    aid = r.get("account_id")
+                    if s_key in side_roster_cnt and aid is not None and int(aid) in roster_id_set:
+                        side_roster_cnt[s_key] += 1
+                if side_roster_cnt["radiant"] == 0 and side_roster_cnt["dire"] == 0:
                     continue
-                mid = int(rep.get("match_id") or 0)
-                if not mid or mid in seen_mids:
-                    continue
-                seen_mids.add(mid)
-                focus_side = str(rep.get("focus_side") or "dire")
-                rad_win = bool(rep.get("radiant_win"))
-                squad_won = rad_win if focus_side == "radiant" else (not rad_win)
-                own_list = rep.get("radiant_pos_1_to_5" if focus_side == "radiant" else "dire_pos_1_to_5") or []
-                opp_list = rep.get("dire_pos_1_to_5" if focus_side == "radiant" else "radiant_pos_1_to_5") or []
+                squad_side = "radiant" if side_roster_cnt["radiant"] >= side_roster_cnt["dire"] else "dire"
+                own_rows = [r for r in m_rows if str(r.get("side") or "").lower() == squad_side]
+                opp_rows = [r for r in m_rows if str(r.get("side") or "").lower() != squad_side]
+                squad_won = any(bool(r.get("won")) for r in own_rows)
+
                 if need_pool:
-                    for pl in own_list:
+                    for pl in own_rows:
                         hid = int(pl.get("hero_id") or 0)
                         if hid <= 0:
                             continue
@@ -159,7 +203,7 @@ def load_squad_hero_pool_and_against_stats() -> Tuple[Dict[int, Dict[str, Any]],
                         if squad_won:
                             sp["wins"] += 1
                 if need_against:
-                    for pl in opp_list:
+                    for pl in opp_rows:
                         hid = int(pl.get("hero_id") or 0)
                         if hid <= 0:
                             continue
@@ -168,7 +212,12 @@ def load_squad_hero_pool_and_against_stats() -> Tuple[Dict[int, Dict[str, Any]],
                         if squad_won:
                             slot["against_win"] += 1
 
-    return squad_pool, list(against_map.values())
+    against_list = list(against_map.values())
+    _SQUAD_HERO_POOL_CACHE["key"] = cache_key
+    _SQUAD_HERO_POOL_CACHE["ts"] = now_ts
+    _SQUAD_HERO_POOL_CACHE["pool"] = dict(squad_pool)
+    _SQUAD_HERO_POOL_CACHE["against"] = list(against_list)
+    return squad_pool, against_list
 
 
 def compute_real_bp_matchup_stats(
@@ -734,6 +783,8 @@ def build_draft_and_combo_analysis(
     """
     rad_scores = compute_team_draft_scores(radiant_players, dire_players)
     dire_scores = compute_team_draft_scores(dire_players, radiant_players)
+    shared_hs_map = load_hero_stats_by_id()
+    shared_squad_pool, shared_against_data = load_squad_hero_pool_and_against_stats()
 
     dim_names = {
         "init": "先手开团",
@@ -800,7 +851,13 @@ def build_draft_and_combo_analysis(
             weaknesses.append(flaw_msg)
 
         # 2) 基于真实历史交手 (against_games / against_win) 与分段位胜率的克制检测
-        real_bp_stats = compute_real_bp_matchup_stats(own_picks=own, enemy_picks=opp)
+        real_bp_stats = compute_real_bp_matchup_stats(
+            own_picks=own,
+            enemy_picks=opp,
+            squad_hero_pool=shared_squad_pool,
+            against_heroes_data=shared_against_data,
+            hero_stats_by_id=shared_hs_map,
+        )
         for opp_stat in real_bp_stats.get("enemy_against_stats") or []:
             if not opp_stat.get("insufficient_sample") and opp_stat.get("against_win_rate") is not None:
                 if opp_stat["against_win_rate"] < 45.0:

@@ -52,7 +52,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache"
 ROSTER_FILE = BASE_DIR / "roster.json"
 REPORTS_DIR = BASE_DIR / "reports"
-ENGINE_VERSION = "2026.11.t3.2"
+ENGINE_VERSION = "2026.12.t3.12"
 SITE_NAME = "刀塔账房"
 SITE_SUBTITLE = "五黑战后复盘与赛前作战室"
 
