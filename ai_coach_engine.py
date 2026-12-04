@@ -2494,158 +2494,245 @@ def validate_coaching_schema(
     return True, ""
 
 
-def _collect_ground_truth_tokens(
-    report: Dict[str, Any], input_payload: Optional[Dict[str, Any]] = None
-) -> Tuple[set, set]:
-    """
-    合法时间点严格只来自事件时间线（击杀、阵亡、购买、团战起止、目标），允许 ±5 秒；
-    四位以上整数集合继续从比赛报告和输入 payload 中提取。
-    """
-    valid_time_secs: set = set()
-    valid_big_nums: set = set()
+_ITEM_COST_BY_KEY_CACHE: Optional[Dict[str, int]] = None
 
-    def _add_event_sec(sec_val: Any) -> None:
+
+def _get_item_cost_by_key() -> Dict[str, int]:
+    """惰性加载 .cache/items_constants.json 中的物品价格表（供 T3-5 过滤 >=1000 金购买事件）。"""
+    global _ITEM_COST_BY_KEY_CACHE
+    if _ITEM_COST_BY_KEY_CACHE is not None:
+        return _ITEM_COST_BY_KEY_CACHE
+    costs: Dict[str, int] = {}
+    items_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "items_constants.json")
+    if os.path.exists(items_path):
+        try:
+            with open(items_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        costs[str(k)] = int(v.get("cost") or 0)
+        except Exception:
+            pass
+    _ITEM_COST_BY_KEY_CACHE = costs
+    return costs
+
+
+def _collect_scoped_ground_truth_tokens(
+    report: Dict[str, Any], input_payload: Optional[Dict[str, Any]] = None
+) -> Tuple[set, Dict[int, set], set]:
+    """
+    T3-5 · 按玩家与团队粒度收集事件时间点（均允许 ±5 秒误差）：
+    - 每名玩家仅包含其自身事件：击杀、阵亡、买活、>=1000 金购买、以及其参与过（有伤害/阵亡/治疗）的团战起止时间；
+    - 团队层面仅包含：团战起止时间、肉山与防御塔/兵营摧毁时间；
+    - 四位以上整数集合继续从比赛报告和输入 payload 中提取（跳过 grok_coaching 与 fact_check_event_index）。
+    """
+    team_time_secs: set = set()
+    player_time_secs_by_slot: Dict[int, set] = {}
+    valid_big_nums: set = set()
+    item_costs = _get_item_cost_by_key()
+
+    def _add_sec_to(target_set: set, sec_val: Any) -> None:
         if isinstance(sec_val, bool) or not isinstance(sec_val, (int, float)):
             return
         total_s = int(round(float(sec_val)))
         if 0 <= total_s <= 10800:
             for delta in range(-5, 6):
                 if total_s + delta >= 0:
-                    valid_time_secs.add(total_s + delta)
+                    target_set.add(total_s + delta)
 
-    def _add_event_time_str(val: Any) -> None:
+    def _add_ts_str_to(target_set: set, val: Any) -> None:
         if not isinstance(val, str) or not val:
             return
         for m_ts in re.finditer(r"(?<!\d)(\d{1,3}):(\d{2})(?!\d)", val):
             m_int, s_int = int(m_ts.group(1)), int(m_ts.group(2))
             if 0 <= m_int <= 180 and 0 <= s_int < 60:
-                _add_event_sec(m_int * 60 + s_int)
+                _add_sec_to(target_set, m_int * 60 + s_int)
         for m_zh in re.finditer(r"(\d{1,3})分(\d{1,2})秒", val):
             m_int, s_int = int(m_zh.group(1)), int(m_zh.group(2))
             if 0 <= m_int <= 180 and 0 <= s_int < 60:
-                _add_event_sec(m_int * 60 + s_int)
+                _add_sec_to(target_set, m_int * 60 + s_int)
 
-    def _extract_event_timelines(rep_obj: Dict[str, Any]) -> None:
-        if not isinstance(rep_obj, dict):
-            return
-        # 1. 阶段流水：击杀、阵亡、购买、阶段关键事件
-        raw_phases = rep_obj.get("phases_data") or []
+    def _slot_set(slot_int: int) -> set:
+        return player_time_secs_by_slot.setdefault(int(slot_int), set())
+
+    # 预先建立 (side, pos) -> slot 与 (side, hero_short_zh) -> slot 映射
+    side_pos_to_slot: Dict[Tuple[str, int], int] = {}
+    side_hero_to_slot: Dict[Tuple[str, str], int] = {}
+    if isinstance(report, dict):
+        for side_key, list_key in (("radiant", "radiant_pos_1_to_5"), ("dire", "dire_pos_1_to_5")):
+            for p in (report.get(list_key) or []):
+                if not isinstance(p, dict) or p.get("player_slot") is None:
+                    continue
+                pslot = int(p["player_slot"])
+                _slot_set(pslot)
+                if p.get("pos") is not None:
+                    side_pos_to_slot[(side_key, int(p["pos"]))] = pslot
+                hzh = str(p.get("hero_short_zh") or "").strip()
+                if hzh:
+                    side_hero_to_slot[(side_key, hzh)] = pslot
+
+    # 统一从报告现有结构按玩家与团队粒度提取事件时间点，并合并 fc_ext 紧凑增量补充
+    if isinstance(report, dict):
+        raw_phases = report.get("phases_data") or []
         phases_iter = raw_phases if isinstance(raw_phases, list) else list(raw_phases.values())
         for pd in phases_iter:
             if not isinstance(pd, dict) or pd.get("available") is False:
                 continue
             for ev in (pd.get("events") or []):
                 if isinstance(ev, dict):
-                    _add_event_sec(ev.get("time_sec") if ev.get("time_sec") is not None else ev.get("time"))
-                    _add_event_time_str(ev.get("time_str"))
-                else:
-                    _add_event_time_str(ev)
+                    ekind = str(ev.get("kind") or ev.get("type") or "").lower()
+                    if ekind in ("roshan", "tower", "barracks", "building"):
+                        _add_sec_to(team_time_secs, ev.get("time_sec") if ev.get("time_sec") is not None else ev.get("time"))
+                        _add_ts_str_to(team_time_secs, ev.get("time_str"))
             for pl in (pd.get("players") or []):
                 if not isinstance(pl, dict):
                     continue
+                pslot = pl.get("slot") if pl.get("slot") is not None else pl.get("player_slot")
+                if pslot is None:
+                    pslot = side_pos_to_slot.get((str(pl.get("side") or ""), int(pl.get("pos") or 0)))
+                if pslot is None:
+                    continue
+                target = _slot_set(int(pslot))
                 for ke in (pl.get("kills_events") or []):
                     if isinstance(ke, dict):
-                        _add_event_sec(ke.get("time_sec") if ke.get("time_sec") is not None else ke.get("time"))
-                        _add_event_time_str(ke.get("time_str"))
+                        _add_sec_to(target, ke.get("time_sec") if ke.get("time_sec") is not None else ke.get("time"))
+                        _add_ts_str_to(target, ke.get("time_str"))
                     else:
-                        _add_event_time_str(ke)
+                        _add_ts_str_to(target, ke)
                 for de in (pl.get("deaths_events") or []):
                     if isinstance(de, dict):
-                        _add_event_sec(de.get("time_sec") if de.get("time_sec") is not None else de.get("time"))
-                        _add_event_time_str(de.get("time_str"))
+                        _add_sec_to(target, de.get("time_sec") if de.get("time_sec") is not None else de.get("time"))
+                        _add_ts_str_to(target, de.get("time_str"))
                     else:
-                        _add_event_time_str(de)
+                        _add_ts_str_to(target, de)
                 for it in (pl.get("items_bought") or []):
                     if isinstance(it, dict):
-                        _add_event_sec(it.get("time_sec") if it.get("time_sec") is not None else it.get("time"))
-                        _add_event_time_str(it.get("time_str"))
-                    else:
-                        _add_event_time_str(it)
+                        ikey = str(it.get("key") or it.get("item_key") or "")
+                        if item_costs.get(ikey, 0) >= 1000:
+                            _add_sec_to(target, it.get("time_sec") if it.get("time_sec") is not None else it.get("time"))
+                            _add_ts_str_to(target, it.get("time_str"))
 
-        # 2. 选手关键装备购买时间轴
-        for side_k in ("radiant_pos_1_to_5", "dire_pos_1_to_5"):
-            for p in (rep_obj.get(side_k) or []):
-                if not isinstance(p, dict):
+        for side_key, list_key in (("radiant", "radiant_pos_1_to_5"), ("dire", "dire_pos_1_to_5")):
+            for p in (report.get(list_key) or []):
+                if not isinstance(p, dict) or p.get("player_slot") is None:
                     continue
-                for kt in (p.get("key_item_timings") or []):
-                    _add_event_time_str(kt)
+                target = _slot_set(int(p["player_slot"]))
                 for ktr in (p.get("key_item_timings_rich") or []):
                     if isinstance(ktr, dict):
-                        _add_event_sec(ktr.get("time_sec") if ktr.get("time_sec") is not None else ktr.get("time"))
-                        _add_event_time_str(ktr.get("time_str"))
+                        ikey = str(ktr.get("key") or ktr.get("item_key") or "")
+                        if item_costs.get(ikey, 0) >= 1000:
+                            _add_sec_to(target, ktr.get("time_sec") if ktr.get("time_sec") is not None else ktr.get("time"))
+                            _add_ts_str_to(target, ktr.get("time_str"))
+                for fir in (p.get("final_items_rich") or []):
+                    if isinstance(fir, dict):
+                        ikey = str(fir.get("key") or fir.get("item_key") or "")
+                        if item_costs.get(ikey, 0) >= 1000:
+                            _add_sec_to(target, fir.get("purchase_time_sec"))
+                            _add_ts_str_to(target, fir.get("purchase_time_str"))
 
-        # 3. 团战起止时间
-        for tf in (rep_obj.get("key_teamfights") or []):
-            if isinstance(tf, dict):
-                _add_event_sec(tf.get("start_sec"))
-                _add_event_sec(tf.get("end_sec"))
-                _add_event_time_str(tf.get("start_str"))
-                _add_event_time_str(tf.get("end_str"))
-                _add_event_time_str(tf.get("time_range"))
-                _add_event_time_str(tf.get("time"))
-
-        df = rep_obj.get("deep_forensics") or {}
+        # 团战起止时间（按参与情况归入个人 + 全部归入团队）
+        df = report.get("deep_forensics") or {}
+        has_df_tfs = False
         if isinstance(df, dict) and df.get("available") is not False:
             raw_tfs = df.get("teamfight_forensics")
-            if isinstance(raw_tfs, list):
+            if isinstance(raw_tfs, list) and raw_tfs:
+                has_df_tfs = True
                 for tf in raw_tfs:
-                    if isinstance(tf, dict):
-                        _add_event_sec(tf.get("start_sec"))
-                        _add_event_sec(tf.get("end_sec"))
-                        _add_event_time_str(tf.get("time_range"))
-            raw_ms_root = df.get("map_space_by_side") or {}
-            if isinstance(raw_ms_root, dict) and raw_ms_root.get("available") is not False:
-                for side_ms in raw_ms_root.values():
-                    if isinstance(side_ms, dict) and side_ms.get("available") is not False:
-                        for sev in (side_ms.get("solo_pickoff_events") or []):
-                            if isinstance(sev, dict):
-                                _add_event_sec(sev.get("time_sec") if sev.get("time_sec") is not None else sev.get("time"))
-                                _add_event_time_str(sev.get("time_str"))
+                    if not isinstance(tf, dict):
+                        continue
+                    _add_sec_to(team_time_secs, tf.get("start_sec"))
+                    _add_sec_to(team_time_secs, tf.get("end_sec"))
+                    _add_ts_str_to(team_time_secs, tf.get("time_range"))
+                    for pm in (tf.get("players_execution_matrix") or []):
+                        if not isinstance(pm, dict):
+                            continue
+                        if (
+                            (pm.get("damage") or 0) > 0
+                            or (pm.get("deaths") or 0) > 0
+                            or (pm.get("healing") or 0) > 0
+                        ):
+                            pslot = pm.get("slot")
+                            if pslot is None:
+                                pslot = side_pos_to_slot.get((str(pm.get("side") or ""), int(pm.get("pos") or 0)))
+                            if pslot is not None:
+                                target = _slot_set(int(pslot))
+                                _add_sec_to(target, tf.get("start_sec"))
+                                _add_sec_to(target, tf.get("end_sec"))
             raw_mo_root = df.get("macro_objectives_by_side") or {}
             if isinstance(raw_mo_root, dict) and raw_mo_root.get("available") is not False:
-                for side_mo in raw_mo_root.values():
-                    if isinstance(side_mo, dict) and side_mo.get("available") is not False:
-                        for rev in (side_mo.get("roshan_events") or []):
-                            if isinstance(rev, dict):
-                                _add_event_sec(rev.get("time_sec") if rev.get("time_sec") is not None else rev.get("time"))
-                                _add_event_time_str(rev.get("time_str"))
-                            else:
-                                _add_event_time_str(rev)
+                for side_k, side_mo in raw_mo_root.items():
+                    if not isinstance(side_mo, dict) or side_mo.get("available") is False:
+                        continue
+                    for bb in (side_mo.get("buyback_events") or []):
+                        if isinstance(bb, dict):
+                            pslot = side_pos_to_slot.get((str(side_k), int(bb.get("pos") or 0)))
+                            if pslot is not None:
+                                target = _slot_set(pslot)
+                                _add_sec_to(target, bb.get("time_sec"))
+                                _add_ts_str_to(target, bb.get("time_str"))
+                    for rev in (side_mo.get("roshan_events") or []):
+                        if isinstance(rev, dict):
+                            _add_sec_to(team_time_secs, rev.get("time_sec") if rev.get("time_sec") is not None else rev.get("time"))
+                            _add_ts_str_to(team_time_secs, rev.get("time_str"))
+                        else:
+                            _add_ts_str_to(team_time_secs, rev)
 
-        # 4. 地图目标时间线（防御塔、兵营、肉山、魔方）与关键录像节点
-        for list_k in ("objective_markers", "roshan_and_tower_timeline", "top3_replay_moments"):
-            for item in (rep_obj.get(list_k) or []):
-                if isinstance(item, dict):
-                    _add_event_sec(item.get("time_sec") if item.get("time_sec") is not None else item.get("time"))
-                    _add_event_time_str(item.get("time_str"))
-
-    def _extract_payload_event_timelines(payload_obj: Dict[str, Any]) -> None:
-        if not isinstance(payload_obj, dict):
-            return
-        for pb in (payload_obj.get("phases_breakdown") or []):
-            if not isinstance(pb, dict):
+        for tf in (report.get("key_teamfights") or []):
+            if not isinstance(tf, dict):
                 continue
-            for pl in (pb.get("own_players") or []):
-                if not isinstance(pl, dict):
+            _add_sec_to(team_time_secs, tf.get("start_sec"))
+            _add_sec_to(team_time_secs, tf.get("end_sec"))
+            _add_ts_str_to(team_time_secs, tf.get("start_str"))
+            _add_ts_str_to(team_time_secs, tf.get("end_str"))
+            _add_ts_str_to(team_time_secs, tf.get("time_range"))
+            if not has_df_tfs:
+                for part in (tf.get("participants") or []):
+                    if not isinstance(part, dict):
+                        continue
+                    if (
+                        (part.get("damage") or 0) > 0
+                        or (part.get("deaths") or 0) > 0
+                        or (part.get("healing") or 0) > 0
+                    ):
+                        pslot = side_hero_to_slot.get(
+                            (str(part.get("side") or ""), str(part.get("hero_short_zh") or "").strip())
+                        )
+                        if pslot is not None:
+                            target = _slot_set(pslot)
+                            _add_sec_to(target, tf.get("start_sec"))
+                            _add_sec_to(target, tf.get("end_sec"))
+
+        for list_k in ("objective_markers", "roshan_and_tower_timeline"):
+            for item in (report.get(list_k) or []):
+                if isinstance(item, dict):
+                    _add_sec_to(team_time_secs, item.get("time_sec") if item.get("time_sec") is not None else item.get("time"))
+                    _add_ts_str_to(team_time_secs, item.get("time_str"))
+
+        # 合并紧凑补充索引 fc_ext（未被上述字段覆盖的团战 bitmask、外塔时间、以及截断掉的 >=1000g 购买）
+        fc_ext = report.get("fc_ext")
+        if isinstance(fc_ext, dict):
+            slot_order = [0, 1, 2, 3, 4, 128, 129, 130, 131, 132]
+            for tf_row in (fc_ext.get("tf") or []):
+                if isinstance(tf_row, list) and len(tf_row) >= 3:
+                    ts_v, te_v, mask_v = tf_row[0], tf_row[1], int(tf_row[2] or 0)
+                    _add_sec_to(team_time_secs, ts_v)
+                    _add_sec_to(team_time_secs, te_v)
+                    for bit_i, sl_v in enumerate(slot_order):
+                        if mask_v & (1 << bit_i):
+                            target = _slot_set(sl_v)
+                            _add_sec_to(target, ts_v)
+                            _add_sec_to(target, te_v)
+            for obj_sec in (fc_ext.get("obj") or []):
+                _add_sec_to(team_time_secs, obj_sec)
+            for sl_k, sec_list in ((fc_ext.get("p") or {}).items()):
+                try:
+                    sl_i = int(sl_k)
+                except (TypeError, ValueError):
                     continue
-                for lst_k in ("items_bought", "kills_events", "deaths_events"):
-                    for s_ev in (pl.get(lst_k) or []):
-                        _add_event_time_str(s_ev)
-        for tf in (payload_obj.get("key_teamfights") or []):
-            if isinstance(tf, dict):
-                _add_event_time_str(tf.get("time"))
-        for p in (payload_obj.get("own_team") or []):
-            if isinstance(p, dict):
-                for kt in (p.get("key_item_timings") or []):
-                    _add_event_time_str(kt)
-        mo = payload_obj.get("macro_objectives") or {}
-        if isinstance(mo, dict):
-            for rev in (mo.get("roshan_events") or []):
-                if isinstance(rev, dict):
-                    _add_event_sec(rev.get("time_sec") if rev.get("time_sec") is not None else rev.get("time"))
-                    _add_event_time_str(rev.get("time_str"))
-                else:
-                    _add_event_time_str(rev)
+                target = _slot_set(sl_i)
+                for sv in (sec_list or []):
+                    _add_sec_to(target, sv)
 
     def _add_num(n_val: int) -> None:
         if abs(n_val) >= 1000:
@@ -2654,7 +2741,7 @@ def _collect_ground_truth_tokens(
     def _walk_numbers(obj: Any) -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
-                if k == "grok_coaching":
+                if k in ("grok_coaching", "fact_check_event_index", "fc_ext"):
                     continue
                 _walk_numbers(v)
         elif isinstance(obj, list):
@@ -2673,12 +2760,24 @@ def _collect_ground_truth_tokens(
                 if raw_n.isdigit():
                     _add_num(int(raw_n))
 
-    _extract_event_timelines(report)
     _walk_numbers(report)
     if input_payload:
-        _extract_payload_event_timelines(input_payload)
         _walk_numbers(input_payload)
-    return valid_time_secs, valid_big_nums
+    return team_time_secs, player_time_secs_by_slot, valid_big_nums
+
+
+def _collect_ground_truth_tokens(
+    report: Dict[str, Any], input_payload: Optional[Dict[str, Any]] = None
+) -> Tuple[set, set]:
+    """
+    兼容接口：返回 (所有合法事件时间点集合, 四位以上整数集合)。
+    按玩家与团队粒度拆分的时间点核查请使用 _collect_scoped_ground_truth_tokens / fact_check_coaching_output。
+    """
+    team_secs, player_by_slot, valid_big_nums = _collect_scoped_ground_truth_tokens(report, input_payload)
+    union_secs = set(team_secs)
+    for p_secs in player_by_slot.values():
+        union_secs.update(p_secs)
+    return union_secs, valid_big_nums
 
 
 def fact_check_coaching_output(
@@ -2687,15 +2786,51 @@ def fact_check_coaching_output(
     input_payload: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    抽取判词里的 mm:ss 时间点和四位以上数字，与比赛输入数据比对；
+    T3-5: 抽取判词里的 mm:ss 时间点和四位以上数字，按作用域与比赛输入数据比对：
+    - 个人判词句子仅与该名玩家自身事件（击杀、阵亡、买活、>=1000金购买、参与过的团战起止，±5秒）比对；
+    - 团队层面句子仅与团战起止、肉山和塔的时间（±5秒）比对；
     对不上的句子删掉，并把核查统计记入 structured['fact_check_audit']。
     """
-    valid_time_secs, valid_big_nums = _collect_ground_truth_tokens(report, input_payload)
+    team_time_secs, player_time_secs_by_slot, valid_big_nums = _collect_scoped_ground_truth_tokens(
+        report, input_payload
+    )
+
+    raw_side = (report.get("focus_side") or report.get("user_team_side") or "dire") if isinstance(report, dict) else "dire"
+    focus_side = "radiant" if raw_side in ("radiant", "天辉") else "dire"
+    focus_list = (report.get("radiant_pos_1_to_5") if focus_side == "radiant" else report.get("dire_pos_1_to_5")) if isinstance(report, dict) else []
+    focus_slots = set()
+    focus_pos_to_slot: Dict[int, int] = {}
+    for p in (focus_list or []):
+        if isinstance(p, dict) and p.get("player_slot") is not None:
+            ps = int(p["player_slot"])
+            focus_slots.add(ps)
+            if p.get("pos") is not None:
+                focus_pos_to_slot[int(p["pos"])] = ps
+
+    def _resolve_player_time_secs(slot_val: Any, pos_val: Any = None) -> set:
+        try:
+            s_int = int(slot_val) if slot_val is not None else None
+        except (TypeError, ValueError):
+            s_int = None
+        if s_int is not None and s_int in focus_slots and s_int in player_time_secs_by_slot:
+            return player_time_secs_by_slot[s_int]
+        try:
+            p_int = int(pos_val) if pos_val is not None else None
+        except (TypeError, ValueError):
+            p_int = None
+        if p_int is not None and p_int in focus_pos_to_slot:
+            mapped_s = focus_pos_to_slot[p_int]
+            if mapped_s in player_time_secs_by_slot:
+                return player_time_secs_by_slot[mapped_s]
+        if s_int is not None and s_int in player_time_secs_by_slot:
+            return player_time_secs_by_slot[s_int]
+        return set()
+
     verified_count = 0
     removed_count = 0
     removed_sentences: List[Dict[str, Any]] = []
 
-    def _check_sentence(sent: str) -> Tuple[bool, bool, List[str]]:
+    def _check_sentence(sent: str, allowed_time_secs: set) -> Tuple[bool, bool, List[str]]:
         """返回 (has_fact_tokens, is_valid, bad_tokens)"""
         ts_matches = list(re.finditer(r"(?<!\d)(\d{1,3}):(\d{2})(?!\d)", sent))
         zh_ts_matches = list(re.finditer(r"(\d{1,3})分(\d{1,2})秒", sent))
@@ -2712,11 +2847,11 @@ def fact_check_coaching_output(
         bad_tokens: List[str] = []
         for m in ts_matches:
             mm, ss = int(m.group(1)), int(m.group(2))
-            if (mm * 60 + ss) not in valid_time_secs:
+            if (mm * 60 + ss) not in allowed_time_secs:
                 bad_tokens.append(m.group(0))
         for m in zh_ts_matches:
             mm, ss = int(m.group(1)), int(m.group(2))
-            if (mm * 60 + ss) not in valid_time_secs:
+            if (mm * 60 + ss) not in allowed_time_secs:
                 bad_tokens.append(m.group(0))
         for m in num_matches:
             raw_n = m.group(0).replace(",", "")
@@ -2725,7 +2860,7 @@ def fact_check_coaching_output(
 
         return True, len(bad_tokens) == 0, bad_tokens
 
-    def _filter_text(text: Any, field_label: str) -> str:
+    def _filter_text(text: Any, field_label: str, allowed_time_secs: set) -> str:
         nonlocal verified_count, removed_count
         if not isinstance(text, str) or not text.strip():
             return "" if not isinstance(text, str) else text
@@ -2734,7 +2869,7 @@ def fact_check_coaching_output(
         for part in parts:
             if not part.strip():
                 continue
-            has_tokens, is_ok, bad_toks = _check_sentence(part)
+            has_tokens, is_ok, bad_toks = _check_sentence(part, allowed_time_secs)
             if not has_tokens:
                 kept.append(part)
             elif is_ok:
@@ -2750,7 +2885,7 @@ def fact_check_coaching_output(
         result = "".join(kept).strip()
         return result if result else "（相关具体时间或数值未通过事实核查已略去）"
 
-    def _filter_list(items: Any, field_label: str) -> List[str]:
+    def _filter_list(items: Any, field_label: str, allowed_time_secs: set) -> List[str]:
         nonlocal verified_count, removed_count
         if not isinstance(items, list):
             return []
@@ -2758,7 +2893,7 @@ def fact_check_coaching_output(
         for item in items:
             if not isinstance(item, str) or not item.strip():
                 continue
-            has_tokens, is_ok, bad_toks = _check_sentence(item)
+            has_tokens, is_ok, bad_toks = _check_sentence(item, allowed_time_secs)
             if not has_tokens:
                 out_items.append(item)
             elif is_ok:
@@ -2773,43 +2908,49 @@ def fact_check_coaching_output(
                 })
         return out_items
 
+    # 团队层面字段：与团战起止、肉山、防御塔时间比对
     for top_k in ("title", "summary", "verdict", "team_practice"):
         if isinstance(structured.get(top_k), str):
-            structured[top_k] = _filter_text(structured[top_k], top_k)
+            structured[top_k] = _filter_text(structured[top_k], top_k, team_time_secs)
 
     sr = structured.get("stage_reviews")
     if isinstance(sr, dict):
         for sr_k in ("early_lanes", "mid_tempo", "late_and_roshan", "overall_verdict"):
             if isinstance(sr.get(sr_k), str):
-                sr[sr_k] = _filter_text(sr[sr_k], f"stage_reviews.{sr_k}")
+                sr[sr_k] = _filter_text(sr[sr_k], f"stage_reviews.{sr_k}", team_time_secs)
 
+    # MVP 字段：与该名 MVP 选手自身事件（若无槽位信息则退回团队时间点）比对
     mvp = structured.get("mvp")
     if isinstance(mvp, dict):
+        mvp_secs = _resolve_player_time_secs(mvp.get("slot"), None)
+        mvp_allowed = mvp_secs if mvp_secs else team_time_secs
         for m_k in ("reason", "comparison"):
             if isinstance(mvp.get(m_k), str):
-                mvp[m_k] = _filter_text(mvp[m_k], f"mvp.{m_k}")
+                mvp[m_k] = _filter_text(mvp[m_k], f"mvp.{m_k}", mvp_allowed)
         if isinstance(mvp.get("evidence"), list):
-            mvp["evidence"] = _filter_list(mvp["evidence"], "mvp.evidence")
+            mvp["evidence"] = _filter_list(mvp["evidence"], "mvp.evidence", mvp_allowed)
 
     if isinstance(structured.get("windows"), list):
         for idx_w, win in enumerate(structured["windows"]):
             if isinstance(win, dict):
                 for w_k in ("title", "detail"):
                     if isinstance(win.get(w_k), str):
-                        win[w_k] = _filter_text(win[w_k], f"windows[{idx_w}].{w_k}")
+                        win[w_k] = _filter_text(win[w_k], f"windows[{idx_w}].{w_k}", team_time_secs)
 
+    # 选手个人字段：严格仅与该名玩家自身事件比对
     for gp in (structured.get("players") or []):
         if not isinstance(gp, dict):
             continue
         pos_tag = f"pos_{gp.get('pos')}"
+        player_allowed = _resolve_player_time_secs(gp.get("slot"), gp.get("pos"))
         for p_k in ("headline", "deep_verdict", "early_story", "mid_story", "late_story", "item_and_blink_audit", "practice"):
             if isinstance(gp.get(p_k), str):
-                gp[p_k] = _filter_text(gp[p_k], f"{pos_tag}.{p_k}")
+                gp[p_k] = _filter_text(gp[p_k], f"{pos_tag}.{p_k}", player_allowed)
         if gp.get("deep_verdict"):
             gp["assessment"] = gp["deep_verdict"]
         for l_k in ("good", "bad"):
             if isinstance(gp.get(l_k), list):
-                gp[l_k] = _filter_list(gp[l_k], f"{pos_tag}.{l_k}")
+                gp[l_k] = _filter_list(gp[l_k], f"{pos_tag}.{l_k}", player_allowed)
 
     audit = {
         "checked_sentences": verified_count + removed_count,
@@ -3065,6 +3206,8 @@ def call_llm_coach_review(
                     "slark_mechanism_audit",
                     "playstyle_archetype_audit",
                     "hero_mechanism_profile",
+                    "fact_check_event_index",
+                    "fc_ext",
                 ):
                     continue
                 if isinstance(v, str) and ("http://" in v or "https://" in v or "steamstatic.com" in v):

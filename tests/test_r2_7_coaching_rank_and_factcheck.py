@@ -2,185 +2,262 @@ import json
 import os
 import random
 import re
+import statistics
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import ai_coach_engine
-from tests.helpers import build_all_sample_reports
+from tests.helpers import build_all_sample_reports, load_all_raw_matches
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _extract_true_event_seconds(report: dict) -> set:
-    """Independent extraction of actual timeline event seconds from a parsed report."""
-    ev_secs = set()
+def _load_item_costs() -> dict:
+    p = os.path.join(REPO_ROOT, ".cache", "items_constants.json")
+    with open(p, encoding="utf-8") as f:
+        raw = json.load(f)
+    return {k: int((v or {}).get("cost") or 0) for k, v in raw.items() if isinstance(v, dict)}
 
-    def _add_sec(val):
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= int(val) <= 10800:
-            ev_secs.add(int(val))
 
-    def _add_ts_str(s):
-        for m in re.finditer(r"(?<!\d)(\d{1,3}):(\d{2})(?!\d)", str(s or "")):
-            mm, ss = int(m.group(1)), int(m.group(2))
-            if 0 <= mm <= 180 and 0 <= ss < 60:
-                ev_secs.add(mm * 60 + ss)
+def _extract_raw_player_and_team_event_seconds(raw_match: dict, item_costs: dict):
+    """直接从原始比赛 JSON 独立提取每位选手自身事件及团队层面事件的真实时间点（秒）。"""
+    tfs = raw_match.get("teamfights") or []
+    by_slot = {}
+    players = raw_match.get("players") or []
+    for idx, rp in enumerate(players):
+        slot = int(rp.get("player_slot") if rp.get("player_slot") is not None else idx)
+        ev = set()
+        for k in (rp.get("kills_log") or []):
+            t = k.get("time")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                ev.add(int(t))
+        for d in (rp.get("deaths_log") or []):
+            t = d.get("time")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                ev.add(int(t))
+        for bb in (rp.get("buyback_log") or []):
+            t = bb.get("time")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                ev.add(int(t))
+        for pu in (rp.get("purchase_log") or []):
+            t = pu.get("time")
+            cost = item_costs.get(str(pu.get("key") or ""), 0)
+            if cost >= 1000 and isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                ev.add(int(t))
+        for tf in tfs:
+            tf_pls = tf.get("players") or []
+            if idx < len(tf_pls):
+                tp = tf_pls[idx]
+                if (tp.get("damage") or 0) > 0 or (tp.get("deaths") or 0) > 0 or (tp.get("healing") or 0) > 0:
+                    if isinstance(tf.get("start"), (int, float)) and tf["start"] >= 0:
+                        ev.add(int(tf["start"]))
+                    if isinstance(tf.get("end"), (int, float)) and tf["end"] >= 0:
+                        ev.add(int(tf["end"]))
+        by_slot[slot] = ev
 
-    for pd in (report.get("phases_data") or []):
-        if not isinstance(pd, dict):
-            continue
-        for ev in (pd.get("events") or []):
-            if isinstance(ev, dict):
-                _add_sec(ev.get("time_sec") if ev.get("time_sec") is not None else ev.get("time"))
-                _add_ts_str(ev.get("time_str"))
-            else:
-                _add_ts_str(ev)
-        for pl in (pd.get("players") or []):
-            if not isinstance(pl, dict):
-                continue
-            for ke in (pl.get("kills_events") or []):
-                _add_sec(ke.get("time_sec") if ke.get("time_sec") is not None else ke.get("time"))
-                _add_ts_str(ke.get("time_str"))
-            for de in (pl.get("deaths_events") or []):
-                _add_sec(de.get("time_sec") if de.get("time_sec") is not None else de.get("time"))
-                _add_ts_str(de.get("time_str"))
-            for it in (pl.get("items_bought") or []):
-                _add_sec(it.get("time_sec") if it.get("time_sec") is not None else it.get("time"))
-                _add_ts_str(it.get("time_str"))
-
-    for side_k in ("radiant_pos_1_to_5", "dire_pos_1_to_5"):
-        for p in (report.get(side_k) or []):
-            if not isinstance(p, dict):
-                continue
-            for kt in (p.get("key_item_timings") or []):
-                _add_ts_str(kt)
-            for ktr in (p.get("key_item_timings_rich") or []):
-                if isinstance(ktr, dict):
-                    _add_sec(ktr.get("time_sec") if ktr.get("time_sec") is not None else ktr.get("time"))
-                    _add_ts_str(ktr.get("time_str"))
-
-    for tf in (report.get("key_teamfights") or []):
-        if isinstance(tf, dict):
-            _add_sec(tf.get("start_sec"))
-            _add_sec(tf.get("end_sec"))
-            _add_ts_str(tf.get("start_str"))
-            _add_ts_str(tf.get("end_str"))
-            _add_ts_str(tf.get("time_range"))
-
-    df = report.get("deep_forensics") or {}
-    for tf in (df.get("teamfight_forensics") or []):
-        if isinstance(tf, dict):
-            _add_sec(tf.get("start_sec"))
-            _add_sec(tf.get("end_sec"))
-            _add_ts_str(tf.get("time_range"))
-
-    for side_ms in (df.get("map_space_by_side") or {}).values():
-        if isinstance(side_ms, dict):
-            for sev in (side_ms.get("solo_pickoff_events") or []):
-                if isinstance(sev, dict):
-                    _add_sec(sev.get("time_sec") if sev.get("time_sec") is not None else sev.get("time"))
-                    _add_ts_str(sev.get("time_str"))
-
-    for side_mo in (df.get("macro_objectives_by_side") or {}).values():
-        if isinstance(side_mo, dict):
-            for rev in (side_mo.get("roshan_events") or []):
-                if isinstance(rev, dict):
-                    _add_sec(rev.get("time_sec") if rev.get("time_sec") is not None else rev.get("time"))
-                    _add_ts_str(rev.get("time_str"))
-                else:
-                    _add_ts_str(rev)
-
-    for om in (report.get("objective_markers") or []):
-        if isinstance(om, dict):
-            _add_sec(om.get("time_sec") if om.get("time_sec") is not None else om.get("time"))
-            _add_ts_str(om.get("time_str"))
-
-    for rt in (report.get("roshan_and_tower_timeline") or []):
-        if isinstance(rt, dict):
-            _add_sec(rt.get("time_sec") if rt.get("time_sec") is not None else rt.get("time"))
-            _add_ts_str(rt.get("time_str"))
-
-    for tm in (report.get("top3_replay_moments") or []):
-        if isinstance(tm, dict):
-            _add_sec(tm.get("time_sec") if tm.get("time_sec") is not None else tm.get("time"))
-            _add_ts_str(tm.get("time_str"))
-
-    return ev_secs
+    team_ev = set()
+    for tf in tfs:
+        if isinstance(tf.get("start"), (int, float)) and tf["start"] >= 0:
+            team_ev.add(int(tf["start"]))
+        if isinstance(tf.get("end"), (int, float)) and tf["end"] >= 0:
+            team_ev.add(int(tf["end"]))
+    for obj in (raw_match.get("objectives") or []):
+        if obj.get("type") in ("CHAT_MESSAGE_ROSHAN_KILL", "building_kill"):
+            t = obj.get("time")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                team_ev.add(int(t))
+    return by_slot, team_ev
 
 
 class TestR27CoachingRankAndFactcheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.raw_matches = load_all_raw_matches()
         all_reps = build_all_sample_reports()
         cls.parsed_reports = [r for r in all_reps.values() if r.get("is_parsed")]
         cls.sample_report = cls.parsed_reports[1]
+        cls.item_costs = _load_item_costs()
 
-    def test_1_200_random_fabricated_timestamps_within_duration_at_least_95pct_deleted(self):
+    def test_1_uniform_per_player_fabricated_timestamps_and_real_event_retention(self):
         """
-        测试用 200 个比赛时长范围内随机编造的时间点，断言至少 95% 被删除；
-        同时断言真实事件时间点（含 ±5 秒内误差）被保留。
+        T3-5 验收：
+        1. 从整场比赛 [0, dur_sec] 均匀抽样（不排除任何区间），每名玩家 200 个时间点，删除率中位数 >= 75%。
+        2. 每名玩家真实事件（击杀、阵亡、买活、>=1000金购买、参与过的团战起止）及团队事件（团战起止、肉山、塔）
+           偏移 ±5 秒以内的误删率 <= 1%。
+        3. 队友的时间点不得用来放行另一名玩家的个人句子。
         """
-        report = json.loads(json.dumps(self.sample_report))
-        dur_m, dur_s = map(int, report["duration_str"].split(":"))
-        dur_sec = dur_m * 60 + dur_s
+        rng = random.Random(20261205)
+        all_player_del_rates = []
+        total_real_checked = 0
+        total_real_false_deleted = 0
 
-        true_ev_secs = _extract_true_event_seconds(report)
-        self.assertGreater(len(true_ev_secs), 20)
-        allowed_band = {t + d for t in true_ev_secs for d in range(-5, 6) if 0 <= t + d <= dur_sec}
-        fabricated_pool = [t for t in range(0, dur_sec + 1) if t not in allowed_band]
-        self.assertGreaterEqual(len(fabricated_pool), 200)
+        for rep in self.parsed_reports:
+            mid = int(rep["match_id"])
+            raw_m = self.raw_matches[mid]
+            dur_sec = int(raw_m.get("duration") or rep.get("duration_sec") or 0)
+            self.assertGreater(dur_sec, 600)
 
-        rng = random.Random(20261111)
-        fab_200 = rng.sample(fabricated_pool, 200)
-        fab_strs = [f"{t // 60:02d}:{t % 60:02d}" for t in fab_200]
+            focus_side = "radiant" if (rep.get("focus_side") or "dire") in ("radiant", "天辉") else "dire"
+            own_team = rep.get("radiant_pos_1_to_5") if focus_side == "radiant" else rep.get("dire_pos_1_to_5")
+            self.assertEqual(len(own_team), 5)
 
-        real_ev = sorted(t for t in true_ev_secs if 60 <= t <= dur_sec - 10)[0]
-        real_plus_4 = real_ev + 4
-        real_str = f"{real_ev // 60:02d}:{real_ev % 60:02d}"
-        real_tol_str = f"{real_plus_4 // 60:02d}:{real_plus_4 % 60:02d}"
+            raw_by_slot, raw_team_ev = _extract_raw_player_and_team_event_seconds(raw_m, self.item_costs)
 
-        structured = {
-            "title": "本局复盘总结",
-            "summary": f"本方在 {real_str} 发生真实节奏节点。又在 {real_tol_str} 完成联动。",
-            "verdict": "整体职责复盘。",
-            "team_practice": "保持沟通。",
-            "stage_reviews": {
-                "early_lanes": "前期正常对线。",
-                "mid_tempo": "中期抱团推进。",
-                "late_and_roshan": "后期控盾。",
-                "overall_verdict": "全局总结。",
-            },
-            "mvp": {"slot": 0, "reason": "发挥稳定"},
-            "players": [
-                {
-                    "slot": i,
-                    "pos": i + 1,
-                    "hero": f"英雄{i + 1}",
-                    "grok_score": 80 - i,
+            # 1) 均匀抽样：每名玩家从 [0, dur_sec] 均匀抽取 200 个时间点（不排除任何区间）
+            report_copy = json.loads(json.dumps(rep))
+            players_payload = []
+            for p in own_team:
+                fab_200 = [rng.randint(0, dur_sec) for _ in range(200)]
+                players_payload.append({
+                    "slot": p["player_slot"],
+                    "pos": int(p["pos"]),
+                    "hero": p["hero_short_zh"],
+                    "grok_score": 80 - int(p["pos"]),
                     "grok_share_pct": 20.0,
-                    "headline": f"{i + 1}号位摘要",
+                    "headline": f"{p['pos']}号位摘要",
                     "deep_verdict": "个人复盘稳定。",
-                    "bad": [f"虚构在 {ts} 出现失误" for ts in fab_strs[i * 40 : (i + 1) * 40]],
-                }
-                for i in range(5)
-            ],
-        }
+                    "bad": [f"随机测试时间 {t // 60:02d}:{t % 60:02d} 出现失误" for t in fab_200],
+                })
 
-        audit = ai_coach_engine.fact_check_coaching_output(structured, report)
-        remaining_bad = []
-        for gp in structured["players"]:
-            remaining_bad.extend(gp.get("bad") or [])
+            structured_fab = {
+                "title": "本局复盘总结",
+                "summary": "整体节奏复盘。",
+                "verdict": "整体职责复盘。",
+                "team_practice": "保持沟通。",
+                "stage_reviews": {
+                    "early_lanes": "前期正常对线。",
+                    "mid_tempo": "中期抱团推进。",
+                    "late_and_roshan": "后期控盾。",
+                    "overall_verdict": "全局总结。",
+                },
+                "mvp": {"slot": own_team[0]["player_slot"], "reason": "发挥稳定"},
+                "players": players_payload,
+            }
+            ai_coach_engine.fact_check_coaching_output(structured_fab, report_copy)
+            for gp in structured_fab["players"]:
+                deleted = 200 - len(gp.get("bad") or [])
+                all_player_del_rates.append(deleted / 200.0)
 
-        deleted_count = 200 - len(remaining_bad)
+            # 2) 真实事件偏移 ±5s 保留率验证（个人 + 团队）
+            report_copy_real = json.loads(json.dumps(rep))
+            real_players_payload = []
+            expected_per_player = []
+            for p in own_team:
+                pslot = int(p["player_slot"])
+                ev_list = sorted(raw_by_slot.get(pslot) or [])
+                sents = []
+                for idx_e, sec in enumerate(ev_list):
+                    delta = [-5, -3, 0, 3, 5][idx_e % 5]
+                    shifted = max(0, min(dur_sec, sec + delta))
+                    sents.append(f"在 {shifted // 60:02d}:{shifted % 60:02d} 发生真实个人事件")
+                expected_per_player.append(len(sents))
+                real_players_payload.append({
+                    "slot": pslot,
+                    "pos": int(p["pos"]),
+                    "hero": p["hero_short_zh"],
+                    "grok_score": 80 - int(p["pos"]),
+                    "grok_share_pct": 20.0,
+                    "headline": f"{p['pos']}号位摘要",
+                    "deep_verdict": "个人复盘稳定。",
+                    "good": sents,
+                })
+
+            team_sents = []
+            for idx_t, sec in enumerate(sorted(raw_team_ev)):
+                delta = [-5, -2, 0, 2, 5][idx_t % 5]
+                shifted = max(0, min(dur_sec, sec + delta))
+                team_sents.append(f"在 {shifted // 60:02d}:{shifted % 60:02d} 发生真实团队节点")
+
+            structured_real = {
+                "title": "本局复盘总结",
+                "summary": "。".join(team_sents) + ("。" if team_sents else "团队复盘。"),
+                "verdict": "整体职责复盘。",
+                "team_practice": "保持沟通。",
+                "stage_reviews": {
+                    "early_lanes": "前期正常对线。",
+                    "mid_tempo": "中期抱团推进。",
+                    "late_and_roshan": "后期控盾。",
+                    "overall_verdict": "全局总结。",
+                },
+                "mvp": {"slot": own_team[0]["player_slot"], "reason": "发挥稳定"},
+                "players": real_players_payload,
+            }
+            audit_real = ai_coach_engine.fact_check_coaching_output(structured_real, report_copy_real)
+            for exp_n, gp in zip(expected_per_player, structured_real["players"]):
+                kept_n = len(gp.get("good") or [])
+                total_real_checked += exp_n
+                total_real_false_deleted += (exp_n - kept_n)
+            team_removed = sum(
+                1 for r_item in (audit_real.get("removed_sentences") or [])
+                if r_item.get("field") == "summary"
+            )
+            total_real_checked += len(team_sents)
+            total_real_false_deleted += team_removed
+
+        self.assertGreaterEqual(len(all_player_del_rates), 100)
+        med_del = statistics.median(all_player_del_rates)
+        false_del_rate = total_real_false_deleted / max(1, total_real_checked)
         self.assertGreaterEqual(
-            deleted_count,
-            190,
-            f"Expected >= 95% (190/200) of fabricated in-match timestamps to be deleted, but only {deleted_count}/200 were deleted!",
+            med_del,
+            0.75,
+            f"均匀抽样每名玩家 200 个时间点的删除率中位数 {med_del*100:.1f}% < 75.0% (min={min(all_player_del_rates)*100:.1f}%)",
         )
-        self.assertIn(real_str, structured["summary"])
-        self.assertIn(real_tol_str, structured["summary"], "Expected ±5s tolerance on real event timestamp")
-        self.assertGreaterEqual(audit.get("removed_count", 0), 190)
+        self.assertLessEqual(
+            false_del_rate,
+            0.01,
+            f"真实事件 ±5s 误删率 {false_del_rate*100:.2f}% ({total_real_false_deleted}/{total_real_checked}) > 1.0%",
+        )
+
+    def test_1b_cross_player_and_cheap_item_timestamps_not_leaked(self):
+        """队友的时间点、未参与的团战起止、以及 <1000 金购买不得放行另一名玩家的个人句子。"""
+        checked_cross = 0
+        for rep in self.parsed_reports:
+            mid = int(rep["match_id"])
+            raw_m = self.raw_matches[mid]
+            focus_side = "radiant" if (rep.get("focus_side") or "dire") in ("radiant", "天辉") else "dire"
+            own_team = rep.get("radiant_pos_1_to_5") if focus_side == "radiant" else rep.get("dire_pos_1_to_5")
+            raw_by_slot, _ = _extract_raw_player_and_team_event_seconds(raw_m, self.item_costs)
+            for pa in own_team:
+                sa = int(pa["player_slot"])
+                band_a = {t + d for t in (raw_by_slot.get(sa) or []) for d in range(-5, 6)}
+                for pb in own_team:
+                    sb = int(pb["player_slot"])
+                    if sb == sa:
+                        continue
+                    only_b = [t for t in sorted(raw_by_slot.get(sb) or []) if t not in band_a]
+                    if only_b:
+                        t_only_b = only_b[0]
+                        s_iso = {
+                            "title": "跨人隔离测试",
+                            "summary": "团队复盘。",
+                            "verdict": "职责复盘。",
+                            "team_practice": "沟通。",
+                            "stage_reviews": {},
+                            "mvp": {"slot": sa, "reason": "稳定"},
+                            "players": [
+                                {
+                                    "slot": sa,
+                                    "pos": int(pa["pos"]),
+                                    "hero": pa["hero_short_zh"],
+                                    "bad": [f"误把队友在 {t_only_b // 60:02d}:{t_only_b % 60:02d} 的事件写到自己头上"],
+                                }
+                            ],
+                        }
+                        ai_coach_engine.fact_check_coaching_output(s_iso, json.loads(json.dumps(rep)))
+                        self.assertEqual(
+                            s_iso["players"][0]["bad"],
+                            [],
+                            f"玩家 {sa} 的个人句不应被队友 {sb} 在 {t_only_b}s 的事件放行",
+                        )
+                        checked_cross += 1
+                        break
+                if checked_cross >= 3:
+                    break
+            if checked_cross >= 3:
+                break
+        self.assertGreaterEqual(checked_cross, 3)
 
     def test_2_mvp_slot_and_reason_mismatch_rejected_and_retried(self):
         """

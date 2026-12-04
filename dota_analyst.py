@@ -52,7 +52,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache"
 ROSTER_FILE = BASE_DIR / "roster.json"
 REPORTS_DIR = BASE_DIR / "reports"
-ENGINE_VERSION = "2026.11.t3.2"
+ENGINE_VERSION = "2026.12.t3.5"
 SITE_NAME = "刀塔账房"
 SITE_SUBTITLE = "五黑战后复盘与赛前作战室"
 
@@ -1915,6 +1915,124 @@ def analyze_match_data(
 
     all_wards_map.sort(key=lambda w: w["time_sec"])
 
+    # T3-5: 仅记录未被 phases_data / teamfight_forensics / objective_markers 覆盖到的少量补充时间点，
+    # 保证按玩家和团队粒度核查 0 漏记且不显著增加报告体积（严守 <1MB 上限）
+    covered_tf_pairs = set()
+    if isinstance(deep_forensics, dict) and deep_forensics.get("available") is not False:
+        for _tf_f in (deep_forensics.get("teamfight_forensics") or []):
+            if isinstance(_tf_f, dict) and _tf_f.get("start_sec") is not None and _tf_f.get("end_sec") is not None:
+                covered_tf_pairs.add((int(_tf_f["start_sec"]), int(_tf_f["end_sec"])))
+    fc_ext_tfs: List[List[int]] = []
+    for _tf_raw in (match.get("teamfights") or []):
+        if not isinstance(_tf_raw, dict):
+            continue
+        _ts = _tf_raw.get("start")
+        _te = _tf_raw.get("end")
+        if not isinstance(_ts, (int, float)) or not isinstance(_te, (int, float)) or _ts < 0 or _te < 0:
+            continue
+        _tsi, _tei = int(_ts), int(_te)
+        if (_tsi, _tei) in covered_tf_pairs:
+            continue
+        _mask = 0
+        for _i_p, _tp in enumerate((_tf_raw.get("players") or [])[:10]):
+            if isinstance(_tp, dict) and (
+                (_tp.get("damage") or 0) > 0
+                or (_tp.get("deaths") or 0) > 0
+                or (_tp.get("healing") or 0) > 0
+            ):
+                _mask |= (1 << _i_p)
+        fc_ext_tfs.append([_tsi, _tei, _mask])
+
+    covered_obj_secs = {
+        int(m["time_sec"]) for m in objective_markers if isinstance(m, dict) and m.get("time_sec") is not None
+    }
+    fc_ext_objs = sorted({
+        int(o["time"])
+        for o in (match.get("objectives") or [])
+        if isinstance(o, dict)
+        and o.get("type") in ("CHAT_MESSAGE_ROSHAN_KILL", "building_kill")
+        and isinstance(o.get("time"), (int, float))
+        and not isinstance(o.get("time"), bool)
+        and o["time"] >= 0
+        and int(o["time"]) not in covered_obj_secs
+    })
+
+    covered_p_secs: Dict[int, set] = {}
+    for _pd in phases_data:
+        if not isinstance(_pd, dict):
+            continue
+        for _pl in (_pd.get("players") or []):
+            if not isinstance(_pl, dict) or _pl.get("slot") is None:
+                continue
+            _cset = covered_p_secs.setdefault(int(_pl["slot"]), set())
+            for _evk in ("kills_events", "deaths_events"):
+                for _e in (_pl.get(_evk) or []):
+                    if isinstance(_e, dict) and _e.get("time") is not None:
+                        _cset.add(int(_e["time"]))
+            for _it in (_pl.get("items_bought") or []):
+                if isinstance(_it, dict) and _it.get("time") is not None:
+                    _ik = str(_it.get("key") or _it.get("item_key") or "")
+                    if int((item_by_key.get(_ik) or {}).get("cost") or 0) >= 1000:
+                        _cset.add(int(_it["time"]))
+    for _fp in radiant_report + dire_report:
+        if not isinstance(_fp, dict) or _fp.get("player_slot") is None:
+            continue
+        _cset = covered_p_secs.setdefault(int(_fp["player_slot"]), set())
+        for _ktr in (_fp.get("key_item_timings_rich") or []):
+            if isinstance(_ktr, dict) and _ktr.get("time_sec") is not None:
+                _ik = str(_ktr.get("key") or _ktr.get("item_key") or "")
+                if int((item_by_key.get(_ik) or {}).get("cost") or 0) >= 1000:
+                    _cset.add(int(_ktr["time_sec"]))
+        for _fir in (_fp.get("final_items_rich") or []):
+            if isinstance(_fir, dict) and _fir.get("purchase_time_sec") is not None:
+                _ik = str(_fir.get("key") or _fir.get("item_key") or "")
+                if int((item_by_key.get(_ik) or {}).get("cost") or 0) >= 1000:
+                    _cset.add(int(_fir["purchase_time_sec"]))
+    if isinstance(deep_forensics, dict) and deep_forensics.get("available") is not False:
+        _pos_to_sl = {
+            ("radiant" if int(_fp["player_slot"]) < 128 else "dire", int(_fp["pos"])): int(_fp["player_slot"])
+            for _fp in (radiant_report + dire_report)
+            if isinstance(_fp, dict) and _fp.get("player_slot") is not None and _fp.get("pos") is not None
+        }
+        for _sk, _mo in ((deep_forensics.get("macro_objectives_by_side") or {}).items()):
+            if isinstance(_mo, dict):
+                for _bb in (_mo.get("buyback_events") or []):
+                    if isinstance(_bb, dict) and _bb.get("time_sec") is not None:
+                        _sl = _pos_to_sl.get((_sk, int(_bb.get("pos") or 0)))
+                        if _sl is not None:
+                            covered_p_secs.setdefault(_sl, set()).add(int(_bb["time_sec"]))
+
+    fc_ext_p: Dict[str, List[int]] = {}
+    for _idx_fc, _rp_fc in enumerate(match.get("players") or []):
+        if not isinstance(_rp_fc, dict):
+            continue
+        _sl_fc = int(_rp_fc.get("player_slot") if _rp_fc.get("player_slot") is not None else _idx_fc)
+        _cov = covered_p_secs.get(_sl_fc) or set()
+        _miss = set()
+        for _ek in ("kills_log", "deaths_log", "buyback_log"):
+            for _eo in (_rp_fc.get(_ek) or []):
+                _tv = _eo.get("time") if isinstance(_eo, dict) else None
+                if isinstance(_tv, (int, float)) and not isinstance(_tv, bool) and _tv >= 0 and int(_tv) not in _cov:
+                    _miss.add(int(_tv))
+        for _po in (_rp_fc.get("purchase_log") or []):
+            if not isinstance(_po, dict):
+                continue
+            _tv = _po.get("time")
+            if isinstance(_tv, (int, float)) and not isinstance(_tv, bool) and _tv >= 0:
+                _ik = str(_po.get("key") or "")
+                if int((item_by_key.get(_ik) or {}).get("cost") or 0) >= 1000 and int(_tv) not in _cov:
+                    _miss.add(int(_tv))
+        if _miss:
+            fc_ext_p[str(_sl_fc)] = sorted(_miss)
+
+    fc_ext: Dict[str, Any] = {}
+    if fc_ext_tfs:
+        fc_ext["tf"] = fc_ext_tfs
+    if fc_ext_objs:
+        fc_ext["obj"] = fc_ext_objs
+    if fc_ext_p:
+        fc_ext["p"] = fc_ext_p
+
     raw_report_out = {
         "_zh_schema_v": 2,
         "engine_version": ENGINE_VERSION,
@@ -1941,6 +2059,7 @@ def analyze_match_data(
         "radiant_gold_adv": gold_adv,
         "radiant_xp_adv": xp_adv,
         "objective_markers": objective_markers,
+        "fc_ext": fc_ext,
         "vision_and_map_data": {
             "wards": all_wards_map,
             "lane_heatmaps": all_lane_heatmaps,
