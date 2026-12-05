@@ -431,6 +431,8 @@ def aggregate_full_history_stats(
     by_account: Dict[int, List[Dict[str, Any]]] = {}
     by_match_side: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
     party_buckets: Dict[int, Dict[str, int]] = {}
+    # 车队人数分桶按 (比赛, 阵营) 记一局：同一阵营几名成员的行只算一次，取其中最大的 party_size
+    party_by_match_side: Dict[Tuple[int, str], Tuple[int, bool]] = {}
 
     for raw in rows or []:
         if not isinstance(raw, dict) or not raw.get("account_id") or not raw.get("match_id"):
@@ -490,10 +492,10 @@ def aggregate_full_history_stats(
 
             ps = r.get("party_size")
             if isinstance(ps, int) and ps >= 1:
-                ps_b = party_buckets.setdefault(ps, {"party_size": ps, "games": 0, "wins": 0})
-                ps_b["games"] += 1
-                if r["won"]:
-                    ps_b["wins"] += 1
+                ms_key = (int(r["match_id"]), "radiant" if int(r["player_slot"]) < 128 else "dire")
+                prev_ps = party_by_match_side.get(ms_key)
+                if prev_ps is None or ps > prev_ps[0]:
+                    party_by_match_side[ms_key] = (ps, bool(r["won"]))
 
         hero_list: List[Dict[str, Any]] = []
         for hid, hb in hero_buckets.items():
@@ -536,6 +538,12 @@ def aggregate_full_history_stats(
             "hero_winrates": hero_list,
             "position_winrates": pos_list,
         }
+
+    for ps, ps_won in party_by_match_side.values():
+        ps_b = party_buckets.setdefault(ps, {"party_size": ps, "games": 0, "wins": 0})
+        ps_b["games"] += 1
+        if ps_won:
+            ps_b["wins"] += 1
 
     # 聚合固定车队人数组合胜率 (2~5 人同局同阵营，合并 included_roster_ids)
     combo_buckets: Dict[Tuple[int, ...], Dict[str, Any]] = {}
