@@ -8,7 +8,7 @@
   },
   "headers": [
     {
-      "source": "/(app\\.5585953b\\.js|styles\\.faa10a4e\\.css)",
+      "source": "/(app\\.bdc4a344\\.js|styles\\.faa10a4e\\.css)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -40,7 +40,7 @@
       "destination": "/api/index.py?__vercel_path=/api/$1"
     },
     {
-      "source": "/app.5585953b.js",
+      "source": "/app.bdc4a344.js",
       "destination": "/static/app.js"
     },
     {

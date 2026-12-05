@@ -35,7 +35,10 @@ const state = {
   pregameActivePos: 1,
   pregameHeroQuery: "",
   pregamePlan: null,
+  pregamePlanPickSig: null, // 当前显示的方案是哪个阵容的
+  pregamePlanInflight: [], // 正在跑的作战方案请求：{ pickSig, useLlm, auto }
   isGeneratingPregameGrok: false,
+  initDataPending: false, // /api/init 还没处理完（队员名字还没填进阵容），赛前作战室的自动请求先等着
   currentMatchId: null,
   currentReport: null,
   pendingMatchId: null,
@@ -1462,6 +1465,8 @@ async function initApp() {
     // ignore history errors
   }
 
+  // /api/init 回来以前，赛前作战室的自动请求先不发（见 requestAndRenderPregamePlan）。
+  state.initDataPending = true;
   if (isInitialPregame) {
     switchWorkspaceMode("pregame", { pushUrl: false, animate: false });
   } else if (isInitialHome) {
@@ -1512,6 +1517,7 @@ async function initApp() {
     renderHomeWorkspace();
     renderSidebarMatches();
     populateSettingsDialog();
+    state.initDataPending = false;
     initPregameWorkspace();
 
     const fallbackMid =
@@ -1532,6 +1538,12 @@ async function initApp() {
     console.error(err);
     if (!directMatchLoaded) {
       showToast(`读取初始数据失败: ${err.message}`);
+    }
+    if (state.initDataPending) {
+      // 没走到上面的 initPregameWorkspace（/api/init 失败或中途渲染出错）：不再等，赛前作战方案照样生成。
+      // /api/init 失败时队员名字是空的，服务器会按花名册补上。
+      state.initDataPending = false;
+      initPregameWorkspace();
     }
   }
 }
@@ -18012,43 +18024,61 @@ function schedulePregamePlan() {
   }, PREGAME_PLAN_DEBOUNCE_MS);
 }
 
-function friendlyPregameError(err) {
-  const msg = String((err && err.message) || "");
-  if ((err && err.name === "TypeError") || /Failed to fetch|NetworkError|Load failed/i.test(msg)) {
-    return "连不上服务器，请检查网络后重试";
-  }
-  if (err && err.name === "SyntaxError") return "服务器返回的内容读不出来，请稍后再试";
-  return msg || "未知错误";
+function getPregamePicks() {
+  const own = (state.pregameOwnPicks || []).filter((x) => Number(x.hero_id) > 0);
+  const enemy = (state.pregameEnemyPicks || []).filter((x) => Number(x.hero_id) > 0);
+  return { own, enemy, sig: JSON.stringify({ own, enemy }) };
 }
 
+// stage：network = 请求没发出去或响应没收完；server = 服务器回了错误；render = 方案回来了，前端显示时出错。
+function friendlyPregameError(err, stage) {
+  if (stage === "render") return "页面显示方案时出错，不是网络问题（详情见浏览器控制台），请刷新后再试";
+  if (stage === "network") {
+    if (err && err.name === "SyntaxError") return "服务器返回的内容读不出来，请稍后再试";
+    return "连不上服务器，请检查网络后重试";
+  }
+  return String((err && err.message) || "") || "未知错误";
+}
+
+// 作战方案只跟双方英雄有关，跟当前打开的是哪场比赛无关。
 // auto：打开页面时自动生成，不是用户点的。没有口令时只在输出区说明，不弹口令框。
+// 同一个阵容同一时间只跑一个请求：要规则方案时，同阵容已经有请求在跑（规则或 AI 的都算，AI 方案包含规则方案）就等那个结果。
+// 回来的结果只要还是当前阵容的就显示，但规则方案不盖掉同一阵容已经显示的 AI 方案。
 async function requestAndRenderPregamePlan({ useLlm = false, auto = false } = {}) {
   const out = document.getElementById("pregame-plan-output");
   if (!out) return;
 
-  const validOwn = (state.pregameOwnPicks || []).filter((x) => Number(x.hero_id) > 0);
-  const validEnemy = (state.pregameEnemyPicks || []).filter((x) => Number(x.hero_id) > 0);
-  const reqPickSig = JSON.stringify({ own: validOwn, enemy: validEnemy });
+  // 请求读的是当前阵容；用户点了按钮，还没触发的防抖请求就不用再发了。
+  if (!auto && pregamePlanDebounceTimer) {
+    clearTimeout(pregamePlanDebounceTimer);
+    pregamePlanDebounceTimer = null;
+  }
+
+  const { own: validOwn, enemy: validEnemy, sig: reqPickSig } = getPregamePicks();
   if (validOwn.length === 0) {
-    state.pregamePlanSeq = (state.pregamePlanSeq || 0) + 1;
-    state.pregamePlanInflightKey = null;
     out.setAttribute("aria-busy", "false");
     out.innerHTML = `<div class="empty-state">请至少在上方点选本方 1~5 号位英雄，作战室将立即生成本局配合连招与前中后期作战纲领。</div>`;
     return;
   }
 
-  // 作战方案只跟双方英雄有关，跟当前打开的是哪场比赛无关。
-  // 同样的阵容已经在请求中就不再发一次（打开 /pregame 时切换模式和初始化会各调一次）。
-  const reqKey = `${reqPickSig}|${useLlm ? "llm" : "rule"}`;
-  if (!useLlm && state.pregamePlanInflightKey === reqKey) return;
-
-  state.pregamePlanSeq = (state.pregamePlanSeq || 0) + 1;
-  const reqSeq = state.pregamePlanSeq;
-  state.pregamePlanInflightKey = reqKey;
   out.setAttribute("aria-busy", "true");
   if (!state.pregamePlan) {
     out.innerHTML = `<div class="empty-state">⏳ 正在生成本局作战方案…</div>`;
   }
+
+  // 打开 /pregame 时 /api/init 还没回来，队员名字还没填进阵容：现在发的请求等名字填好就作废了。
+  // 等 initApp 里的 initPregameWorkspace() 发这一次。
+  if (auto && state.initDataPending) return;
+
+  const inflight = state.pregamePlanInflight;
+  const running = inflight.find((r) => r.pickSig === reqPickSig && (r.useLlm || !useLlm));
+  if (running) {
+    // 这次是用户点的：在跑的哪怕是自动请求，没有口令时也要弹口令框。
+    if (!auto) running.auto = false;
+    return;
+  }
+  const req = { pickSig: reqPickSig, useLlm: Boolean(useLlm), auto: Boolean(auto) };
+  inflight.push(req);
 
   const grokBtn = document.getElementById("btn-pregame-grok");
   if (useLlm && grokBtn) {
@@ -18056,8 +18086,9 @@ async function requestAndRenderPregamePlan({ useLlm = false, auto = false } = {}
     grokBtn.textContent = `🧠 ${getCoachModelDisplayName()} 正在推演本局五黑战术...`;
   }
 
+  let stage = "prepare";
   try {
-    const res = await fetch("/api/pregame_plan", {
+    const fetchOpts = {
       method: "POST",
       headers: getTeamTokenHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
@@ -18065,25 +18096,27 @@ async function requestAndRenderPregamePlan({ useLlm = false, auto = false } = {}
         enemy_picks: validEnemy,
         use_llm: Boolean(useLlm),
       }),
-    });
-    if (reqSeq !== state.pregamePlanSeq) return;
+    };
+    stage = "network";
+    const res = await fetch("/api/pregame_plan", fetchOpts);
     const data = await res.json();
-    const curOwn = (state.pregameOwnPicks || []).filter((x) => Number(x.hero_id) > 0);
-    const curEnemy = (state.pregameEnemyPicks || []).filter((x) => Number(x.hero_id) > 0);
-    const curPickSig = JSON.stringify({ own: curOwn, enemy: curEnemy });
-    if (reqSeq !== state.pregamePlanSeq || curPickSig !== reqPickSig) {
-      return;
-    }
+    stage = "server";
+    // 阵容已经变了：这是旧阵容的结果（包括 401 和报错），不显示。
+    if (getPregamePicks().sig !== reqPickSig) return;
     if (res?.status === 401 || data?.need_team_token) {
       if (!state.pregamePlan) {
         out.innerHTML = `<div class="empty-state">🔒 赛前作战室需要车队口令。在设置里输入口令后，点任意英雄即可生成作战方案。</div>`;
       }
-      if (!auto) promptTeamTokenOn401(res, data);
+      // 防抖请求触发时用户可能已经离开赛前页，不在别的页面弹口令框。
+      if (!req.auto && state.workspaceMode === "pregame") promptTeamTokenOn401(res, data);
       return;
     }
     if (!data.ok) throw new Error(data.error || "生成赛前作战方案失败");
-    state.pregamePlan = data.plan;
+    if (!useLlm && state.pregamePlanPickSig === reqPickSig && state.pregamePlan?.grok_live_brief) return;
+    stage = "render";
     renderPregamePlanOutput(data.plan);
+    state.pregamePlan = data.plan;
+    state.pregamePlanPickSig = reqPickSig;
     if (useLlm) {
       if (data.plan?.grok_live_brief) {
         showToast(`${data.plan.grok_live_brief.model || getCoachModelDisplayName()} 赛前深度战术推演已就绪！`);
@@ -18092,19 +18125,22 @@ async function requestAndRenderPregamePlan({ useLlm = false, auto = false } = {}
       }
     }
   } catch (err) {
-    if (reqSeq === state.pregamePlanSeq) {
-      const reason = friendlyPregameError(err);
-      showToast(`赛前作战方案没生成出来：${reason}`);
+    if (getPregamePicks().sig === reqPickSig) {
+      if (stage === "render") console.error("赛前作战方案显示出错:", err);
+      const reason = friendlyPregameError(err, stage);
+      const what = stage === "render" ? "显示失败" : "没生成出来";
+      showToast(`赛前作战方案${what}：${reason}`);
       if (!state.pregamePlan) {
-        out.innerHTML = `<div class="empty-state">作战方案没生成出来（${escapeHtml(reason)}）。换个英雄或稍后再试。</div>`;
+        const hint = stage === "render" ? "" : "换个英雄或稍后再试。";
+        out.innerHTML = `<div class="empty-state">作战方案${what}（${escapeHtml(reason)}）。${hint}</div>`;
       }
     }
   } finally {
-    if (reqSeq === state.pregamePlanSeq) {
-      state.pregamePlanInflightKey = null;
-      out.setAttribute("aria-busy", "false");
-    }
-    if (useLlm && grokBtn && reqSeq === state.pregamePlanSeq) {
+    inflight.splice(inflight.indexOf(req), 1);
+    const curSig = getPregamePicks().sig;
+    out.setAttribute("aria-busy", inflight.some((r) => r.pickSig === curSig) ? "true" : "false");
+    // AI 按钮在它自己的请求结束时恢复，结果被新阵容取代了也一样。
+    if (useLlm && grokBtn && !inflight.some((r) => r.useLlm)) {
       grokBtn.disabled = false;
       grokBtn.textContent = `🧠 呼叫 ${getCoachModelDisplayName()} 深度推演本局战术`;
     }
