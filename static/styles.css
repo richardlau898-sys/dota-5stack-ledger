@@ -3656,6 +3656,13 @@ select:hover {
   gap: 16px;
 }
 
+.pregame-plan-output[aria-busy="true"] {
+  /* 换英雄后旧方案先变淡，新方案回来再恢复 */
+  opacity: 0.55;
+  transition: opacity 0.2s;
+}
+
+
 .pregame-winloss-grid {
   display: grid;
   grid-template-columns: 1.2fr 1fr;
