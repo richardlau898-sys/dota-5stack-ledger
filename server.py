@@ -1231,7 +1231,7 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             bundle, is_stale = hero_builds_store.get_bundle()
         except hero_builds_store.HeroBuildsUnavailable:
             self._send_json(
-                {"ok": False, "error": "英雄攻略数据暂时取不到。数据每 6 小时自动更新一次，请稍后再试。"},
+                {"ok": False, "error": "英雄攻略数据暂时取不到。数据每天自动更新一次，请稍后再试。"},
                 status=503,
             )
             return

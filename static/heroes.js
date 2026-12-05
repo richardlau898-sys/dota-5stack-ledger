@@ -3,7 +3,9 @@
   const ATTR = { 0: "力量", 1: "敏捷", 2: "智力", 3: "全才" };
   const MIN_WR_N = 20;
   const LOW_N = 30;
-  const STALE_HOURS = 36;
+  // 数据每天更新一次。换版本时新版本攒够 2,000 场（每天最多 450 场，约 5 天）才发布，
+  // 这期间旧数据照常显示，不算「没更新」，所以阈值放到 5.5 天。
+  const STALE_HOURS = 132;
   // 常用外号和英文缩写 → 英雄 short 名。只收录约定俗成、不会指错的叫法。
   const ALIASES = {
     "剑圣": "juggernaut", "屠夫": "pudge", "小牛": "earthshaker", "蓝猫": "storm_spirit", "火猫": "ember_spirit",

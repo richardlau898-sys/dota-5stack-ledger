@@ -1,10 +1,17 @@
 name: CI
 
+# 只在 PR 和 main 上跑（原来每次推分支和 PR 各跑一遍，白白多用一倍 Actions 分钟数）。
+# 同一个 PR 又推了新提交时，取消还在跑的旧一轮；main 上的每一轮都跑完
+# （推到 main 时 check_engine_version 只比较 HEAD~1，被取消的那个提交就没人检查了）。
 on:
   push:
-    branches: ["*"]
+    branches: [main]
   pull_request:
     branches: ["*"]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:

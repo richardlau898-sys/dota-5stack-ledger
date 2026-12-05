@@ -1,6 +1,6 @@
 # 赛后自动复盘
 
-`.github/workflows/auto_analyze.yml` 每 2 小时运行一次 `tools/auto_analyze.py`：
+`.github/workflows/auto_analyze.yml` 每 4 小时运行一次 `tools/auto_analyze.py`：
 
 1. 花名册用网站自己的 `iter_roster_accounts` 读（`account_aliases`、`merged_into`、`account_ids`、`merge_accounts_enabled` 的处理和网站一致）。每个账号从 OpenDota 拉一次最近比赛，留下最近 3 天内**同一边**至少 2 名花名册成员的比赛：一个人的大号小号只算一次，对面的花名册成员不算一起打，没有 `player_slot` 的不知道在哪边、不计入。
    OpenDota 请求之间停 1 秒；遇到 429/5xx 最多请求 3 次，按 `Retry-After` 等待（没有就 2、4 秒），单次等待超过 60 秒或整轮累计超过 120 秒就放弃这个账号，并写进汇总的 `opendota_failed`。
