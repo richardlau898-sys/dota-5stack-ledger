@@ -55,11 +55,30 @@ class TestHeroBuildsQualityOnFixture(unittest.TestCase):
                     self.assertGreaterEqual(s["n"], all_n * hb_build.MIN_ROLE_SHARE, (hid, scope))
 
     def test_pure_components_are_not_core_items(self):
-        od_items = json.loads((FIX / "const" / "items.json").read_text(encoding="utf-8"))
-        components = {c for it in od_items.values() for c in (it.get("components") or [])}
-        pure = {k for k, it in od_items.items() if not it.get("components") and k in components} - hb_build.KEEP_COMPONENTS
-        shown = {i["k"] for h in self.heroes.values() for s in h["scopes"].values() for i in s["items"]}
-        self.assertEqual(shown & pure, set())
+        # 样本里的 items.json 没有 components 字段，这里按 OpenDota 7.42 的配方补上。
+        # 没有配方、只用来合成的基础散件（秘银锤、精气之球）不算核心装备；跳刀、幽魂权杖虽然也是散件，
+        # 本身就是成品，保留；夜叉、慧光、坚韧球自己有配方，是中间装备，照常统计。
+        recipes = {
+            "yasha": ["blade_of_alacrity", "boots_of_elves"], "kaya": ["staff_of_wizardry", "robe"],
+            "pers": ["ring_of_health", "void_stone"], "maelstrom": ["mithril_hammer", "gloves"],
+            "ultimate_scepter": ["point_booster", "staff_of_wizardry", "ogre_axe", "blade_of_alacrity"],
+            "ethereal_blade": ["ghost", "kaya"], "overwhelming_blink": ["blink", "reaver"],
+            "manta": ["yasha", "ultimate_orb"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            const = pathlib.Path(tmp) / "const"
+            shutil.copytree(CONST, const)
+            items = json.loads((const / "items.json").read_text(encoding="utf-8"))
+            for k, comps in recipes.items():
+                items.setdefault(k, {"id": 9000 + len(items), "dname": k, "cost": 3000})["components"] = comps
+            (const / "items.json").write_text(json.dumps(items), encoding="utf-8")
+            iid = {k: items[k]["id"] for k in ("mithril_hammer", "point_booster", "ghost", "blink", "yasha", "kaya", "pers")}
+            cache = _synthetic_cache(tmp, [(8, [J_FURY], 1)] * 20, const=str(const),
+                                     item_0=iid["mithril_hammer"], item_1=iid["point_booster"], item_2=iid["ghost"],
+                                     item_3=iid["blink"], item_4=iid["yasha"], item_5=iid["kaya"], backpack_0=iid["pers"])
+            _, heroes = hb_build.build(cache, str(const))
+        core = {i["k"] for i in heroes[8]["scopes"]["all"]["items"]}
+        self.assertEqual(core, {"ghost", "blink", "yasha", "kaya", "pers"})
 
 
 def _repeated_cache(tmp, copies):
@@ -84,16 +103,18 @@ def _ability_ids(const=CONST):
     return ids
 
 
-def _synthetic_cache(tmp, players, const=CONST, patch=61):
-    """Matches made of (hero_id, [ability names in upgrade order], final level) players, ten to a match."""
+def _synthetic_cache(tmp, players, const=CONST, patch=61, **fields):
+    """Matches made of (hero_id, [ability names in upgrade order], final level) players, ten to a match.
+    Extra keyword arguments (item_0=..., ...) are set on every player."""
     ids = _ability_ids(const)
     out = pathlib.Path(tmp) / "synthetic" / "matches"
     out.mkdir(parents=True)
     for mi in range(0, len(players), 10):
         ps = []
         for j, (hid, seq, level) in enumerate(players[mi:mi + 10]):
-            ps.append({"player_slot": j if j < 5 else 128 + j - 5, "hero_id": hid,
-                       "ability_upgrades_arr": [ids[n] for n in seq], "level": level, "net_worth": 10000 - j})
+            ps.append(dict({"player_slot": j if j < 5 else 128 + j - 5, "hero_id": hid,
+                            "ability_upgrades_arr": [ids[n] for n in seq], "level": level, "net_worth": 10000 - j},
+                           **fields))
         m = {"match_id": 9000000000 + mi, "patch": patch, "start_time": 1795280707 + mi, "duration": 2400,
              "radiant_win": mi % 20 == 0, "avg_rank_tier": 75, "players": ps}
         (out / f"{m['match_id']}.json").write_text(json.dumps(m), encoding="utf-8")

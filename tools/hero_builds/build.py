@@ -36,10 +36,12 @@ MIN_LEVEL_SAMPLES = 50
 # many players (or this share of the tab's games, whichever is larger) are still on it.
 PATH_MIN_PLAYERS = 20
 PATH_MIN_SHARE = 0.02
-# Basic shop items that only exist to be combined (Mithril Hammer, Point Booster ...) are not shown
-# as "core" items even when a game ended with one in the inventory. Blink Dagger is kept: it is
-# also a component (of the upgraded blinks) but is a finished item in its own right.
-KEEP_COMPONENTS = {"blink"}
+# Pure basic components (no recipe of their own, used in other recipes: Mithril Hammer, Point
+# Booster ...) are not shown as "core" items even when a game ended with one in the inventory.
+# Blink Dagger and Ghost Scepter are kept: they are components too (of the upgraded blinks and of
+# Ethereal Blade) but are bought as finished items. Intermediate items with a recipe of their own
+# (Yasha, Kaya, Perseverance ...) are not affected by this rule and are counted.
+KEEP_COMPONENTS = {"blink", "ghost"}
 SKIP_ITEMS = {
     "tango", "flask", "clarity", "faerie_fire", "enchanted_mango", "ward_observer", "ward_sentry",
     "ward_dispenser", "smoke_of_deceit", "dust", "tpscroll", "blood_grenade", "aegis", "cheese",
