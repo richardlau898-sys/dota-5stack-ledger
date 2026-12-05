@@ -40,6 +40,8 @@ def decide(published, candidate, min_new_patch=MIN_NEW_PATCH_MATCHES):
     """(publish?, reason) from two bundle indexes."""
     if not candidate or not candidate.get("matches"):
         return False, "new bundle is empty or unreadable"
+    if "heroes" in candidate and not candidate["heroes"]:
+        return False, "new bundle has no heroes"
     if not published:
         return True, "nothing published yet (or the published bundle could not be read)"
     new_n, old_n = candidate["matches"], published.get("matches") or 0

@@ -62,15 +62,44 @@ LINKED_ABILITIES = {
     # Replicate's slot while an illusion is out; shares the word "morph" with Attribute Shift.
     "morphling_morph_replicate": "morphling_replicate",
 }
+# The "+attributes" upgrade some players take instead of an ability; it is not a talent.
+ATTRIBUTE_BONUS = "special_bonus_attributes"
+# Heroes whose skill points do not follow the shared schedule (Invoker has no ultimate and gets more
+# points): their columns show "point i", not a hero level.
+NO_LEVEL_LABELS = {"invoker"}
 BOOTS = {
     "boots", "power_treads", "phase_boots", "arcane_boots", "tranquil_boots", "travel_boots",
     "travel_boots_2", "guardian_greaves", "boots_of_bearing", "berserkers_sabatons",
 }
 
 
+class ReferenceDataError(Exception):
+    """A reference file is valid JSON but unusable (no heroes ...); the build stops instead of crashing."""
+
+
 def load(path):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def datafeed_list(doc, key):
+    """doc["result"]["data"][key] of a Valve datafeed file, or None when it is not a list."""
+    data = ((doc.get("result") or {}).get("data") or {}) if isinstance(doc, dict) else {}
+    items = data.get(key) if isinstance(data, dict) else None
+    return items if isinstance(items, list) else None
+
+
+def load_herodata(const_dir, hero_id):
+    """Valve's data for one hero; {} when the file is missing, ReferenceDataError when it has no hero."""
+    name = os.path.join("herodata", f"{hero_id}.json")
+    path = os.path.join(const_dir, name)
+    if not os.path.exists(path):
+        return {}
+    heroes = datafeed_list(load(path), "heroes")
+    if not heroes or not isinstance(heroes[0], dict):
+        raise ReferenceDataError(f"{name}: Valve hero data without a hero in it; delete the file so "
+                                 "fetch_constants.py downloads it again")
+    return heroes[0]
 
 
 def fmt_num(v):
@@ -260,7 +289,10 @@ def build(cache_dir, const_dir):
     od_items = load(os.path.join(c, "items.json"))
     item_ids = load(os.path.join(c, "item_ids.json"))
     od_abilities = load(os.path.join(c, "abilities.json"))
-    herolist = load(os.path.join(c, "df_herolist.json"))["result"]["data"]["heroes"]
+    herolist = datafeed_list(load(os.path.join(c, "df_herolist.json")), "heroes")
+    if not herolist:
+        raise ReferenceDataError("df_herolist.json: Valve hero list has no heroes; delete it so "
+                                 "fetch_constants.py downloads it again")
     itemlist = load(os.path.join(c, "df_itemlist.json"))["result"]["data"]["itemabilities"]
     df_item = {it["id"]: it for it in itemlist}
     pn_dir = os.path.join(c, "df_patchnotes")
@@ -269,6 +301,7 @@ def build(cache_dir, const_dir):
         pn_docs = [load(f) for f in sorted(glob.glob(os.path.join(pn_dir, "*.json")))]
     else:
         pn_docs = [load(pn_path)] if os.path.exists(pn_path) else []
+    pn_docs = [d for d in pn_docs if isinstance(d, dict)]  # a "null" file means no notes
     patch_names = {p["id"]: p["name"] for p in load(os.path.join(c, "patch.json"))}
 
     def clean_note(t):
@@ -348,8 +381,7 @@ def build(cache_dir, const_dir):
 
     hero_meta = {}
     for h in herolist:
-        hd_path = os.path.join(c, "herodata", f"{h['id']}.json")
-        hd = load(hd_path)["result"]["data"]["heroes"][0] if os.path.exists(hd_path) else {}
+        hd = load_herodata(c, h["id"])
         npc = h["name"]
         short = npc.replace("npc_dota_hero_", "")
         ha = hero_abilities.get(npc) or {}
@@ -435,6 +467,13 @@ def build(cache_dir, const_dir):
                 point_names = []
                 for i, raw_name in enumerate(seq[:MAX_POINTS]):
                     point_names.append(None)
+                    if raw_name == ATTRIBUTE_BONUS:
+                        known_points[0] += 1
+                        a["points"][i]["__attr__"] += 1
+                        if won:
+                            a["point_wins"][i]["__attr__"] += 1
+                        point_names[i] = "__attr__"
+                        continue
                     if raw_name.startswith("special_bonus"):
                         tier = meta["_talent_tier"].get(raw_name)
                         # Past level 25 players also learn the other talent of each tier; only the
@@ -549,7 +588,8 @@ def build(cache_dir, const_dir):
                     continue
                 top = cnt.most_common(4)
                 points.append({
-                    "i": i + 1, "lvl": point_level.get(i + 1), "reached": reached,
+                    "i": i + 1, "lvl": None if meta["short"] in NO_LEVEL_LABELS else point_level.get(i + 1),
+                    "reached": reached,
                     "top": [{"k": k, "pct": round(100.0 * v / reached, 1)} for k, v in top],
                 })
             walk = mainstream_path(a["seqs"], a["seq_wins"], n)
@@ -620,7 +660,8 @@ def build(cache_dir, const_dir):
     }
     heroes_full = {
         h["id"]: {"id": h["id"], "abilities": abilities_with_points(h), "scopes": h["scopes"],
-                  "patch_notes": hero_meta[h["id"]]["patch_notes"]}
+                  "patch_notes": hero_meta[h["id"]]["patch_notes"],
+                  "level_labels": h["short"] not in NO_LEVEL_LABELS}
         for h in heroes_out
     }
     total_points = known_points[0] + sum(unknown_points.values())
@@ -647,16 +688,19 @@ def write_outputs(index, heroes, bundle=None, out_dir=None):
                 json.dump(full, fh, ensure_ascii=False, separators=(",", ":"))
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", required=True)
     ap.add_argument("--const", required=True)
     ap.add_argument("--bundle")
     ap.add_argument("--out-dir")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if not args.bundle and not args.out_dir:
         ap.error("give --bundle and/or --out-dir")
-    index, heroes = build(args.cache, args.const)
+    try:
+        index, heroes = build(args.cache, args.const)
+    except ReferenceDataError as e:
+        raise SystemExit(f"reference data is not usable, nothing written: {e}")
     if not index["matches"]:
         raise SystemExit("no matches for the current patch in the cache; nothing written")
     write_outputs(index, heroes, bundle=args.bundle, out_dir=args.out_dir)

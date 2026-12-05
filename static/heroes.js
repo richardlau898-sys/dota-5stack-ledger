@@ -67,12 +67,16 @@
     const am = abilityMap(h);
     const pts = s.points;
     if (!pts.length) return `<p class="sub">样本不足，无法给出加点。</p>`;
-    const head = pts.map((p) => `<th title="第 ${p.i} 次加点">${p.lvl == null ? "?" : p.lvl}</th>`).join("");
+    // 卡尔的加点规则和其他英雄不同（没有大招，点数更多），共用的等级推算会标错，只写第几点。
+    const head = pts.map((p) => `<th title="第 ${p.i} 次加点">${h.level_labels === false ? `第 ${p.i} 点` : (p.lvl == null ? "?" : p.lvl)}</th>`).join("");
     // 金框是最多人真实走过的加点路线（数据里的 s.path），跟到少于 20 人为止；后面的列不画金框。
     // 不是每列各取第一名：那样拼出来的路线可能谁也加不出来。
     const path = s.path || [];
     const share = (p, k) => (p.top.find((t) => t.k === k) || {}).pct;
-    const rows = h.abilities.map((a) => {
+    // 「属性加成」（special_bonus_attributes）不是天赋，有人点过时单独一行。
+    const hasAttr = pts.some((p, idx) => path[idx] === "__attr__" || p.top.some((t) => t.k === "__attr__"));
+    const rowAbilities = h.abilities.concat(hasAttr ? [{ key: "__attr__", zh: "属性加成" }] : []);
+    const rows = rowAbilities.map((a) => {
       const cells = pts.map((p, idx) => {
         if (path[idx] === a.key) {
           const v = share(p, a.key);
@@ -82,7 +86,7 @@
         if (v != null && v >= 25) return `<td class="weak" title="${esc(a.zh)} · ${v}%">${Math.round(v)}</td>`;
         return `<td></td>`;
       }).join("");
-      return `<tr><td class="rowh"><img src="${esc(a.img)}" alt="">${esc(a.zh)}</td>${cells}</tr>`;
+      return `<tr><td class="rowh">${a.img ? `<img src="${esc(a.img)}" alt="">` : ""}${esc(a.zh)}</td>${cells}</tr>`;
     }).join("");
     const talRow = `<tr><td class="rowh">天赋</td>${pts.map((p, idx) => (path[idx] === "__talent__" ? `<td class="tal" title="${share(p, "__talent__") == null ? "" : `${share(p, "__talent__")}% 的玩家在这一点点天赋`}">天</td>` : `<td></td>`)).join("")}</tr>`;
     const orders = (s.orders || []).map((o, idx) => `
@@ -158,7 +162,7 @@
       </div>
       ${notesBlock(h)}
       <section class="panel block"><h2>技能加点</h2>
-        <p class="sub">表头是英雄等级；格子里的数字是在这一次加点选这个技能的玩家比例。金框为最多人真实走过的加点路线，跟到少于 20 人为止（场数多的标签页按 2%）；淡框为其他 ≥25% 的选择。</p>
+        <p class="sub">${h.level_labels === false ? "表头是第几次加点（卡尔的加点规则和其他英雄不同，不标英雄等级）" : "表头是英雄等级"}；格子里的数字是在这一次加点选这个技能的玩家比例。金框为最多人真实走过的加点路线，跟到少于 20 人为止（场数多的标签页按 2%）；淡框为其他 ≥25% 的选择。</p>
         ${skillsBlock(h, s)}</section>
       <section class="panel block"><h2>天赋</h2>
         <p class="sub">金框为选择更多的一侧。比例只统计点了这一级天赋的对局。</p>

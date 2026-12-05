@@ -58,8 +58,37 @@ def get(url, tries=4, sleep=time.sleep, deadline=None, clock=time.monotonic):
             sleep(wait)
 
 
-def save(path, raw):
-    json.loads(raw)  # refuse to write anything that is not valid JSON
+def _feed(doc, key):
+    data = ((doc.get("result") or {}).get("data") or {}) if isinstance(doc, dict) else {}
+    items = data.get(key) if isinstance(data, dict) else None
+    return items if isinstance(items, list) else []
+
+
+# What a usable copy of each kind of file looks like. Valve sometimes answers 200 with an empty list.
+CHECKS = {
+    "opendota": lambda d: isinstance(d, (dict, list)) and len(d) > 0,
+    "herolist": lambda d: len(_feed(d, "heroes")) > 0,
+    "itemlist": lambda d: len(_feed(d, "itemabilities")) > 0,
+    "herodata": lambda d: len(_feed(d, "heroes")) > 0 and isinstance(_feed(d, "heroes")[0], dict),
+    "patchnoteslist": lambda d: isinstance(d, dict) and isinstance(d.get("patches"), list),
+    "patchnotes": lambda d: isinstance(d, dict),
+}
+
+
+def usable(path, check=None):
+    """The file exists, is JSON and passes check."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return check is None or bool(check(doc))
+
+
+def save(path, raw, check=None):
+    doc = json.loads(raw)  # refuse to write anything that is not valid JSON
+    if check is not None and not check(doc):
+        raise ValueError("the downloaded file is valid JSON but not usable (empty or wrong shape)")
     tmp = path + ".tmp"
     with open(tmp, "wb") as fh:
         fh.write(raw)
@@ -70,23 +99,26 @@ def _warn(msg):
     print(msg, file=sys.stderr)
 
 
-def fetch(path, url, max_age_hours=None, fetcher=get, log=None):
-    """Download url into path. Returns "new", "fresh" (skipped, young enough) or "kept" (old copy kept)."""
-    if max_age_hours is not None and os.path.exists(path) and time.time() - os.path.getmtime(path) < max_age_hours * 3600:
+def fetch(path, url, max_age_hours=None, fetcher=get, log=None, check=None):
+    """Download url into path. Returns "new", "fresh" (skipped, young enough) or "kept" (old copy kept).
+
+    A copy only counts as fresh or worth keeping when it is usable (valid JSON that passes check)."""
+    if (max_age_hours is not None and os.path.exists(path)
+            and time.time() - os.path.getmtime(path) < max_age_hours * 3600 and usable(path, check)):
         return "fresh"
     try:
-        save(path, fetcher(url))
+        save(path, fetcher(url), check)
         return "new"
     except Exception as e:  # noqa: BLE001 - any failure falls back to the previous copy
-        if os.path.exists(path):
+        if usable(path, check):
             (log or _warn)(f"warning: {url} failed ({e}); keeping the previous copy")
             return "kept"
         raise
 
 
-def keep(path, label, reason):
-    """Not requested this run: the cached copy stays. Fails when there is none."""
-    if not os.path.exists(path):
+def keep(path, label, reason, check=None):
+    """Not requested this run: the cached copy stays. Fails when there is no usable one."""
+    if not usable(path, check):
         raise SystemExit(f"{label}: not downloaded ({reason}) and there is no cached copy; "
                          "the build needs it, so this step fails")
     return "kept"
@@ -124,29 +156,34 @@ def main(argv=None, fetcher=None, clock=time.monotonic, sleep=time.sleep):
                   "keeping the cached copies of everything not downloaded yet")
         return over[0]
 
-    def grab(name, url, max_age=None):
+    def grab(name, url, kind, max_age=None):
         path = os.path.join(a.out, name)
         if out_of_time():
-            result = keep(path, name, f"time budget of {a.budget_minutes:g} minutes used up")
+            result = keep(path, name, f"time budget of {a.budget_minutes:g} minutes used up", CHECKS[kind])
         else:
-            result = fetch(path, url, max_age, fetcher=fetcher)
+            try:
+                result = fetch(path, url, max_age, fetcher=fetcher, check=CHECKS[kind])
+            except Exception as e:  # noqa: BLE001 - say which file, then stop
+                raise SystemExit(f"{name}: download failed ({e}) and there is no usable cached copy; "
+                                 "the build needs it, so this step fails")
         status[result] += 1
         return result
 
     for name in ("patch", "heroes", "items", "item_ids", "abilities", "ability_ids", "hero_abilities"):
-        grab(f"{name}.json", OD + name)
+        grab(f"{name}.json", OD + name, "opendota")
         pace(1.2)
-    grab("df_herolist.json", DF + "herolist?language=schinese")
-    grab("df_itemlist.json", DF + "itemlist?language=schinese")
+    grab("df_herolist.json", DF + "herolist?language=schinese", "herolist")
+    grab("df_itemlist.json", DF + "itemlist?language=schinese", "itemlist")
     with open(os.path.join(a.out, "df_herolist.json"), encoding="utf-8") as fh:
         heroes = json.load(fh)["result"]["data"]["heroes"]
     failed_in_a_row = 0
     for h in heroes:
         name = os.path.join("herodata", f"{h['id']}.json")
         if failed_in_a_row >= HERODATA_BREAKER:
-            status[keep(os.path.join(a.out, name), name, f"{HERODATA_BREAKER} hero data downloads failed in a row")] += 1
+            status[keep(os.path.join(a.out, name), name, f"{HERODATA_BREAKER} hero data downloads failed in a row",
+                        CHECKS["herodata"])] += 1
             continue
-        result = grab(name, DF + f"herodata?language=schinese&hero_id={h['id']}", a.herodata_max_age)
+        result = grab(name, DF + f"herodata?language=schinese&hero_id={h['id']}", "herodata", a.herodata_max_age)
         if result == "new":
             failed_in_a_row = 0
             pace(0.3)
@@ -155,14 +192,14 @@ def main(argv=None, fetcher=None, clock=time.monotonic, sleep=time.sleep):
             if failed_in_a_row == HERODATA_BREAKER:
                 _warn(f"warning: hero data failed {HERODATA_BREAKER} times in a row; not requesting it again "
                       "this run, the remaining heroes keep their cached copies")
-    grab("df_patchnoteslist.json", DF + "patchnoteslist?language=schinese")
+    grab("df_patchnoteslist.json", DF + "patchnoteslist?language=schinese", "patchnoteslist")
     with open(os.path.join(a.out, "df_patchnoteslist.json"), encoding="utf-8") as fh:
         names = [p["patch_name"] for p in json.load(fh).get("patches") or []]
     family = patch_family(names)
     for ver in family:
         # A published patch's notes do not change, so a copy from the last day is good enough.
         grab(os.path.join("df_patchnotes", f"{ver}.json"),
-             DF + f"patchnotes?version={ver}&language=schinese", a.herodata_max_age)
+             DF + f"patchnotes?version={ver}&language=schinese", "patchnotes", a.herodata_max_age)
     print(f"constants in {a.out}: {len(heroes)} heroes, patch notes {', '.join(family) or 'none'}; "
           f"downloaded {status['new']}, still fresh {status['fresh']}, kept old copy {status['kept']}")
     return 0

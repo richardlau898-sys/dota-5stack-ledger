@@ -184,6 +184,18 @@ class TestHeroBuildsQualityOnRepeatedFixture(unittest.TestCase):
                 self.assertEqual(len(s["path"]), len(s["points"]))
                 self.assertNotIn("seqs", s, "只存路径，不存每个玩家的加点序列")
 
+    def test_invoker_columns_have_no_level_labels(self):
+        # 卡尔没有大招，加点规则和其他英雄不同，用全体英雄推出来的等级会标错；只写第几点。
+        inv = self.heroes[74]
+        self.assertTrue(inv["scopes"]["all"]["points"])
+        self.assertIs(inv["level_labels"], False)
+        self.assertEqual({p["lvl"] for s in inv["scopes"].values() for p in s["points"]}, {None})
+        labelled = [hid for hid, h in self.heroes.items() if hid != 74 and h["scopes"]["all"]["points"]]
+        self.assertTrue(labelled)
+        for hid in labelled:
+            self.assertIs(self.heroes[hid]["level_labels"], True, hid)
+            self.assertEqual(self.heroes[hid]["scopes"]["all"]["points"][0]["lvl"], 1, hid)
+
     def test_valve_ability_ids_fill_gaps_in_opendota_ids(self):
         # OpenDota 的 ability_ids 跟不上新版本（7.42 人马天赋 1956 缺失），Valve 英雄数据里有。
         busiest = max(self.heroes.values(), key=lambda h: h["scopes"]["all"]["n"])
@@ -422,6 +434,103 @@ class TestLinkedAbilitiesInBuild(unittest.TestCase):
         last = {t["k"]: t["pct"] for t in self.heroes[54]["scopes"]["all"]["points"][12]["top"]}
         self.assertEqual(last, {"life_stealer_infest": 100.0})
         self.assertNotIn("life_stealer_consume", self.index["unknown_point_names"])
+
+
+RUBICK_WITH_ATTRIBUTES = [
+    "rubick_fade_bolt", "rubick_telekinesis", "rubick_fade_bolt", "rubick_arcane_supremacy", "rubick_fade_bolt",
+    "rubick_spell_steal", "rubick_fade_bolt", "rubick_arcane_supremacy", "rubick_arcane_supremacy",
+    "rubick_arcane_supremacy", "special_bonus_hp_200", "special_bonus_attributes", "rubick_spell_steal",
+    "special_bonus_attributes", "special_bonus_attributes", "special_bonus_unique_rubick_6", "special_bonus_attributes",
+    "rubick_telekinesis", "rubick_telekinesis"]  # 样本比赛 9099862339 里的真实顺序
+
+
+class TestOddReferenceDataAndPicks(unittest.TestCase):
+    def _const(self, tmp, mutate):
+        const = pathlib.Path(tmp) / "const"
+        shutil.copytree(CONST, const)
+        mutate(const)
+        return str(const)
+
+    def test_hero_data_with_no_hero_fails_clearly(self):
+        # Valve 返回合法 JSON 但 heroes 是空的：原来 build.py 直接 IndexError。
+        with tempfile.TemporaryDirectory() as tmp:
+            const = self._const(tmp, lambda c: (c / "herodata" / "8.json").write_text('{"result":{"data":{"heroes":[]}}}'))
+            with self.assertRaises(hb_build.ReferenceDataError) as cm:
+                hb_build.build(CACHE, const)
+            self.assertIn("herodata/8.json", str(cm.exception))
+            # 命令行：报错退出（工作流到这一步就停了，不会发布），也不写数据包
+            bundle = os.path.join(tmp, "out", "hero_builds.json.gz")
+            with self.assertRaises(SystemExit) as cm:
+                hb_build.main(["--cache", CACHE, "--const", const, "--bundle", bundle])
+            self.assertIn("herodata/8.json", str(cm.exception.code))
+            self.assertFalse(os.path.exists(bundle))
+
+    def test_hero_list_with_no_heroes_fails_clearly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            const = self._const(tmp, lambda c: (c / "df_herolist.json").write_text('{"result":{"data":{"heroes":[]}}}'))
+            with self.assertRaises(hb_build.ReferenceDataError) as cm:
+                hb_build.build(CACHE, const)
+            self.assertIn("df_herolist.json", str(cm.exception))
+        # 发布保护也不放行没有英雄的数据包
+        self.assertFalse(hb_guard.decide({"patch_id": 61, "matches": 100}, {"patch_id": 61, "matches": 120, "heroes": []})[0])
+
+    def test_null_patch_notes_mean_no_notes(self):
+        def null_notes(c):
+            (c / "df_patchnotes.json").unlink()
+            (c / "df_patchnotes").mkdir()
+            (c / "df_patchnotes" / "7.42.json").write_text("null")
+        with tempfile.TemporaryDirectory() as tmp:
+            index, heroes = hb_build.build(CACHE, self._const(tmp, null_notes))
+        self.assertFalse(index["has_patch_notes"])
+        self.assertFalse(any(h["patch_notes"] for h in heroes.values()))
+
+    def test_attribute_bonus_picks_are_not_talents(self):
+        # special_bonus_attributes（属性加成）不是天赋：不能让第 12、14、15、17 点显示成「天赋」。
+        with tempfile.TemporaryDirectory() as tmp:
+            _, heroes = hb_build.build(_synthetic_cache(tmp, [(86, RUBICK_WITH_ATTRIBUTES, 17)] * 30), CONST)
+        s = heroes[86]["scopes"]["all"]
+        tops = {p["i"]: [t["k"] for t in p["top"]] for p in s["points"]}
+        for i in (12, 14, 15, 17):
+            self.assertEqual(tops[i], ["__attr__"], i)
+        self.assertEqual([i for i, k in tops.items() if k == ["__talent__"]], [11, 16])
+        self.assertEqual(s["path"].count("__talent__"), 2)
+        self.assertEqual(s["path"].count("__attr__"), 4)
+        self.assertEqual(sum(t["taken"] for t in s["talents"]), 2 * 30)
+
+
+class TestReferenceDataValidation(unittest.TestCase):
+    """20 小时内的英雄数据不再重新下载；先确认文件能用，能用才算「还新」。"""
+
+    GOOD = json.dumps({"result": {"data": {"heroes": [{"id": 8, "name": "npc_dota_hero_juggernaut", "abilities": []}]}}}).encode()
+    EMPTY = b'{"result":{"data":{"heroes":[]}}}'
+
+    def test_young_but_unusable_hero_data_is_downloaded_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "8.json")
+            with open(path, "wb") as fh:
+                fh.write(self.EMPTY)
+            status = hb_fetch.fetch(path, "https://example.invalid/h", max_age_hours=20, fetcher=lambda u: self.GOOD,
+                                    check=hb_fetch.CHECKS["herodata"])
+            self.assertEqual(status, "new")
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), self.GOOD)
+
+    def test_unusable_download_is_not_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "8.json")
+            with open(path, "wb") as fh:
+                fh.write(self.GOOD)
+            status = hb_fetch.fetch(path, "https://example.invalid/h", fetcher=lambda u: self.EMPTY,
+                                    check=hb_fetch.CHECKS["herodata"], log=lambda m: None)
+            self.assertEqual(status, "kept")
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), self.GOOD)
+            with self.assertRaises(ValueError):
+                hb_fetch.fetch(os.path.join(tmp, "new.json"), "https://example.invalid/h", fetcher=lambda u: self.EMPTY,
+                               check=hb_fetch.CHECKS["herodata"])
+        for kind, doc in (("herolist", {"result": {"data": {"heroes": []}}}), ("itemlist", {"result": {"data": {}}}),
+                          ("patchnotes", None), ("patchnoteslist", {"patches": None}), ("opendota", {})):
+            self.assertFalse(hb_fetch.CHECKS[kind](doc), kind)
 
 
 class TestPatchNotesFamily(unittest.TestCase):
@@ -680,6 +789,10 @@ class TestHeroesPageScript(unittest.TestCase):
         self.assertNotIn("7.42 刚更新", self.js)
         self.assertIn("超凡入圣", self.js)
         self.assertIn("万古流芳", self.js)
+
+    def test_invoker_header_and_attribute_row(self):
+        self.assertTrue("level_labels === false" in self.js and "第 ${p.i} 点" in self.js, "卡尔只写第几点")
+        self.assertTrue('"__attr__"' in self.js and "属性加成" in self.js, "属性加成单独一行，不算天赋")
 
     def test_items_come_before_neutral_items(self):
         self.assertLess(self.js.index("<h2>终局出装</h2>"), self.js.index("<h2>中立物品</h2>"))
