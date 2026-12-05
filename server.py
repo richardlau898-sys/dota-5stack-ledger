@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
@@ -161,6 +162,7 @@ def is_match_already_analyzed(match_id: Any) -> bool:
 
 
 _RECENT_MATCHES_CACHE: Dict[int, Dict[str, Any]] = {}
+_RECENT_MATCHES_CACHE_MAX = 256
 
 
 def fetch_recent_matches_formatted(
@@ -400,6 +402,12 @@ def fetch_recent_matches_formatted(
             "items": out,
             "from_network": fetched_from_network,
         }
+        # 任何人都能用不同的数字 account_id 往这里加条目，留最近用过的 256 个
+        if len(_RECENT_MATCHES_CACHE) > _RECENT_MATCHES_CACHE_MAX:
+            for old_key, _ in sorted(_RECENT_MATCHES_CACHE.items(), key=lambda kv: kv[1].get("ts", 0))[
+                : len(_RECENT_MATCHES_CACHE) - _RECENT_MATCHES_CACHE_MAX
+            ]:
+                _RECENT_MATCHES_CACHE.pop(old_key, None)
     return out
 
 
@@ -1096,6 +1104,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Robots-Tag", "noindex")
         self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1114,6 +1124,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", f"public, max-age={max_age}, s-maxage={max_age * 3}")
         self.send_header("X-Robots-Tag", "noindex")
         self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1443,7 +1455,7 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                         rel = "styles.css"
                         is_hashed_asset = True
                 file_path = (STATIC_DIR / rel).resolve()
-                if not str(file_path).startswith(str(STATIC_DIR.resolve())):
+                if not str(file_path).startswith(str(STATIC_DIR.resolve()) + os.sep):
                     self._send_json({"ok": False, "error": "拒绝访问该路径"}, status=403)
                     return
 
@@ -1469,6 +1481,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
                 self.send_header("X-Robots-Tag", "noindex")
                 self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
                 self.end_headers()
                 return
 
@@ -1491,6 +1505,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("X-Robots-Tag", "noindex")
             self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(wire_body)
 
@@ -1515,10 +1531,32 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _reject_cross_site_post(self) -> bool:
+        """挡住别的网站替浏览器发来的 POST（CSRF）。返回 True 表示已经拒绝并回复。
+
+        本地没配 TEAM_TOKEN 时写操作是放开的，恶意网页可以用自动提交的表单打到本机的 server.py，
+        花大模型额度、改 roster.json、写生产 Supabase。浏览器跨站提交表单只能用下面三种 Content-Type，
+        而且一定带 Origin；本站前端的 POST 都是同源的 application/json（或没有请求体）。
+        """
+        ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype in ("application/x-www-form-urlencoded", "multipart/form-data", "text/plain"):
+            self._send_json({"ok": False, "error": "请求格式不对：只接受 JSON"}, status=415)
+            return True
+        origin = str(self.headers.get("Origin") or "").strip()
+        host = str(self.headers.get("Host") or "").strip().lower()
+        if origin and host:
+            origin_host = urllib.parse.urlparse(origin).netloc.lower()
+            if origin == "null" or origin_host != host:
+                self._send_json({"ok": False, "error": "跨站请求已拒绝"}, status=403)
+                return True
+        return False
+
     def do_POST(self) -> None:
         path, qs = self._resolve_path_and_qs()
 
         try:
+            if self._reject_cross_site_post():
+                return
             if not self._require_team_token():
                 return
 
@@ -1632,12 +1670,20 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 if raw_target is None or str(raw_target).strip() == "":
                     self._send_json({"ok": False, "error": "请输入目标数值"}, status=400)
                     return
-                target_val = round(float(raw_target), 2)
+                try:
+                    target_val = round(float(raw_target), 2)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "error": "目标数值格式不正确"}, status=400)
+                    return
+                # NaN / inf 写进去以后 /api/init 会输出 NaN，所有人的首页都解析失败
+                if not math.isfinite(target_val) or abs(target_val) > 100000:
+                    self._send_json({"ok": False, "error": "目标数值超出范围"}, status=400)
+                    return
                 default_dir, label_fn = allowed_metrics[metric]
                 direction = str(body.get("direction") or default_dir)
                 if direction not in ("min", "max"):
                     direction = default_dir
-                label_zh = str(body.get("label_zh") or label_fn(target_val))
+                label_zh = str(body.get("label_zh") or label_fn(target_val))[:60]
                 goal_obj = {
                     "metric": metric,
                     "direction": direction,

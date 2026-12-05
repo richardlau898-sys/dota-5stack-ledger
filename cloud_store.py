@@ -7,6 +7,7 @@ Dota 2 五黑复盘与赛前作战室 - 云端持久化数据库引擎 (cloud_st
 """
 
 import json
+import math
 import os
 import time
 import urllib.error
@@ -844,6 +845,15 @@ def cloud_save_notified_match_ids(match_ids: Set[int], cfg: Optional[Dict[str, s
 _PLAYER_GOALS_CACHE: Dict[str, Any] = {"url": "", "ts": 0.0, "goals": None}
 
 
+def _finite_goal_target(value):
+    """目标数值：读不出来、NaN 或无穷大时返回 None（这样的目标跳过，免得 /api/init 输出 NaN）。"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def cloud_fetch_player_goals(cfg: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, Any]]:
     """R3-4: 从 Supabase public.player_goals（或 Storage / 本地 /tmp 缓存）读取队员个人目标。"""
     import time
@@ -873,7 +883,7 @@ def cloud_fetch_player_goals(cfg: Optional[Dict[str, str]] = None) -> Dict[str, 
                 rows = json.loads(resp.read().decode("utf-8"))
                 if isinstance(rows, list):
                     for r in rows:
-                        if isinstance(r, dict) and r.get("account_id") and r.get("metric") and r.get("target") is not None:
+                        if isinstance(r, dict) and r.get("account_id") and r.get("metric") and _finite_goal_target(r.get("target")) is not None:
                             out[str(int(r["account_id"]))] = {
                                 "metric": str(r["metric"]),
                                 "direction": str(r.get("direction") or "max"),
@@ -895,7 +905,7 @@ def cloud_fetch_player_goals(cfg: Optional[Dict[str, str]] = None) -> Dict[str, 
                     data = json.loads(resp.read().decode("utf-8"))
                     if isinstance(data, dict):
                         for k, v in data.items():
-                            if isinstance(v, dict) and v.get("metric") and v.get("target") is not None:
+                            if isinstance(v, dict) and v.get("metric") and _finite_goal_target(v.get("target")) is not None:
                                 out[str(k)] = {
                                     "metric": str(v["metric"]),
                                     "direction": str(v.get("direction") or "max"),
@@ -916,7 +926,7 @@ def cloud_fetch_player_goals(cfg: Optional[Dict[str, str]] = None) -> Dict[str, 
             data = json.loads(local_file.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 for k, v in data.items():
-                    if isinstance(v, dict) and v.get("metric") and v.get("target") is not None:
+                    if isinstance(v, dict) and v.get("metric") and _finite_goal_target(v.get("target")) is not None:
                         out[str(k)] = {
                             "metric": str(v["metric"]),
                             "direction": str(v.get("direction") or "max"),
