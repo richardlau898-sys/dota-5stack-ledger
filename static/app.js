@@ -4155,8 +4155,8 @@ function renderKeyNumbersFactCheckSection(report) {
         .slice(0, 2)
         .map((b) =>
           typeof b === "string"
-            ? b
-            : `${b.label_zh || ""}${b.stacks ? `×${b.stacks}` : ""}`
+            ? escapeHtml(b)
+            : `${escapeHtml(b.label_zh || "")}${b.stacks ? `×${escapeHtml(b.stacks)}` : ""}`
         )
         .filter(Boolean)
         .join(" · ");
@@ -5206,7 +5206,7 @@ function auditAllMicroDimensions(report, df, targetSide, targetSideZh) {
           title: "5. 地图空间与团战外阵亡记录",
           reason: `9分钟后全队记录 <b>${solos.length} 次团战外阵亡</b>（${solos
             .slice(0, 3)
-            .map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`)
+            .map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`)
             .join("、")}）。`,
         }
       : solos.length >= 1
@@ -5214,7 +5214,7 @@ function auditAllMicroDimensions(report, df, targetSide, targetSideZh) {
           level: "warn",
           badge: `⚠️ ${solos.length}次团战外阵亡`,
           title: "5. 地图空间与团战外阵亡记录",
-          reason: `9分钟后记录 ${solos.length} 次团战外阵亡（${solos.map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`).join("、")}）。`,
+          reason: `9分钟后记录 ${solos.length} 次团战外阵亡（${solos.map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`).join("、")}）。`,
         }
       : { level: "good", badge: "✓ 0次", title: "5. 地图空间与团战外阵亡记录", reason: "9分钟后无团战外阵亡" };
 
@@ -9209,7 +9209,7 @@ function computeStageRankings(stageKey, report) {
       if (midSolos.length > 0) {
         badParts.push(
           `中期团战外阵亡 <b>${midSolos.length} 次</b>（${midSolos
-            .map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`)
+            .map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`)
             .join("、")}）`
         );
       }
@@ -9290,7 +9290,7 @@ function computeStageRankings(stageKey, report) {
       if (lateSolos.length > 0) {
         badParts.push(
           `后期团战外阵亡：<b>${lateSolos
-            .map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`)
+            .map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`)
             .join("、")}</b>`
         );
       }
@@ -9362,7 +9362,7 @@ function computeStageRankings(stageKey, report) {
       if (ctx.soloEvents.length > 0) {
         badParts.push(
           `全场团战外阵亡 <b>${ctx.soloEvents.length} 次</b>（${ctx.soloEvents
-            .map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`)
+            .map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`)
             .join("、")}）`
         );
       }
@@ -9485,10 +9485,10 @@ function buildRichFourStageCardsHtml(report) {
 
   const laneMatchupBullets = lanes.map((ln) => {
     const direHeroes = (ln.dire_heroes || [])
-      .map((h) => `${h.hero_short_zh}(${h.lh10 ?? 0}/${h.dn10 ?? 0}刀·${fmtNum(h.gold10 || 0)}金)`)
+      .map((h) => `${escapeHtml(h.hero_short_zh)}(${h.lh10 ?? 0}/${h.dn10 ?? 0}刀·${fmtNum(h.gold10 || 0)}金)`)
       .join("+");
     const radHeroes = (ln.radiant_heroes || [])
-      .map((h) => `${h.hero_short_zh}(${h.lh10 ?? 0}/${h.dn10 ?? 0}刀·${fmtNum(h.gold10 || 0)}金)`)
+      .map((h) => `${escapeHtml(h.hero_short_zh)}(${h.lh10 ?? 0}/${h.dn10 ?? 0}刀·${fmtNum(h.gold10 || 0)}金)`)
       .join("+");
     const ownLine = side === "dire" ? `夜魇 ${direHeroes}` : `天辉 ${radHeroes}`;
     const oppLine = side === "dire" ? `天辉 ${radHeroes}` : `夜魇 ${direHeroes}`;
@@ -13315,7 +13315,7 @@ function buildPhaseSpecificDeepAuditHtml(activePd, report) {
           }${
             midSolos.length > 0
               ? `⚠️ 期间存在 <b>${midSolos.length} 次团战外阵亡</b>（${midSolos
-                  .map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`)
+                  .map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`)
                   .join("、")}）；`
               : ""
           }${hasGreedyMidas ? `⚠️ 中期裸出点金手略微延后了微光披风等救人装成型时间。` : ""}`;
@@ -13510,7 +13510,7 @@ function buildPhaseSpecificDeepAuditHtml(activePd, report) {
                     ? `🟢 后期仅阵亡 ${d} 次，系正面决胜团被敌方集火切入，倒下前打足输出由队友顺势完成收割（0次落单白给）！`
                     : `🟢 后期 ${d} 次阵亡均属决胜团第一波顶前排吃满敌方技能、掩护1号位收割团灭对手的功勋战术牺牲！`
                   : lateSolos.length > 0
-                  ? `⚠️ 后期团战外阵亡：${lateSolos.map((s) => `${s.time_str} 被 ${s.killer_zh || "敌方"} 击杀`).join("、")}。`
+                  ? `⚠️ 后期团战外阵亡：${lateSolos.map((s) => `${escapeHtml(s.time_str)} 被 ${escapeHtml(s.killer_zh || "敌方")} 击杀`).join("、")}。`
                   : ""
               }${itemAuditSnippet}`,
               report
