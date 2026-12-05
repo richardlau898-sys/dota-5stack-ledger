@@ -163,6 +163,32 @@ def is_match_already_analyzed(match_id: Any) -> bool:
 _RECENT_MATCHES_CACHE: Dict[int, Dict[str, Any]] = {}
 
 
+def _newest_cached_recent_list(paths: list) -> Optional[list]:
+    best, best_ts = None, -1
+    for cf in paths:
+        try:
+            data = json.loads(cf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, list) or not data:
+            continue
+        ts = max(int((m or {}).get("start_time") or 0) for m in data)
+        if ts > best_ts:
+            best, best_ts = data, ts
+    return best
+
+
+def _latest_analyzed_match_id(recent: list, squad_ledger: Any) -> Optional[int]:
+    """最近一场已复盘的比赛。比赛编号随时间递增，所以取最大的编号；账本里的场次不一定带开始时间。"""
+    ids = [int(m["match_id"]) for m in recent if m.get("is_analyzed") and str(m.get("match_id") or "").isdigit()]
+    if isinstance(squad_ledger, dict):
+        for m in squad_ledger.get("analyzed_matches") or []:
+            mid = (m or {}).get("match_id")
+            if str(mid or "").isdigit():
+                ids.append(int(mid))
+    return max(ids) if ids else None
+
+
 def fetch_recent_matches_formatted(
     account_id: int,
     limit: int = 12,
@@ -205,13 +231,8 @@ def fetch_recent_matches_formatted(
             raw_list = None
 
     if raw_list is None:
-        for cf in (recent_cache_file, tmp_recent_cache_file):
-            if cf.exists():
-                try:
-                    raw_list = json.loads(cf.read_text(encoding="utf-8"))
-                    break
-                except Exception:
-                    raw_list = None
+        # 仓库里的那份是部署时的快照；带口令的人刷新过以后，新列表在 /tmp 里。取两份里最近一场更新的那份。
+        raw_list = _newest_cached_recent_list([recent_cache_file, tmp_recent_cache_file])
 
     out = []
     for m in (raw_list or [])[:limit]:
@@ -1223,17 +1244,6 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 wins = sum(1 for m in recent if m.get("won"))
                 losses = len(recent) - wins
                 win_rate = round((wins / len(recent)) * 100, 1) if recent else 0.0
-                latest_mid = None
-                analyzed_in_recent = [m for m in recent if m.get("is_analyzed")]
-                if analyzed_in_recent:
-                    latest_mid = int(analyzed_in_recent[0]["match_id"])
-                else:
-                    existing_files = sorted(REPORTS_DIR.glob("match_*.json"), reverse=True)
-                    for ef in existing_files:
-                        m_id = re.fullmatch(r"match_(\d+)\.json", ef.name)
-                        if m_id:
-                            latest_mid = int(m_id.group(1))
-                            break
                 profile_obj = {
                     "profile": {
                         "account_id": main_id,
@@ -1244,6 +1254,14 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                     "recent_matches": recent,
                 }
                 squad_ledger = load_or_build_squad_ledger(REPORTS_DIR, roster, recent, allow_write=has_token)
+                latest_mid = _latest_analyzed_match_id(recent, squad_ledger)
+                if latest_mid is None:
+                    existing_ids = [
+                        int(m_id.group(1))
+                        for ef in REPORTS_DIR.glob("match_*.json")
+                        if (m_id := re.fullmatch(r"match_(\d+)\.json", ef.name))
+                    ]
+                    latest_mid = max(existing_ids) if existing_ids else None
                 hero_map, _ = get_hero_constants_map(allow_network=has_token)
                 heroes_catalog = sorted(hero_map.values(), key=lambda x: x["id"])
                 self._send_json({
