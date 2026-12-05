@@ -158,6 +158,9 @@ class TestT13BackendBugs(unittest.TestCase):
             tmppath = pathlib.Path(tmpdir)
             rep = json.loads(json.dumps(self.reports[8774383260]))
             rep["focus_side"] = "dire"
+            # 原样本没有花名册成员（无本方视角会被总账跳过），这里设成夜魇视角
+            rep["user_team_side"] = "dire"
+            rep["has_team_perspective"] = True
             rep["radiant_win"] = False  # Dire won
             for p in rep.get("dire_pos_1_to_5") or []:
                 p["contrib_share_pct"] = None

@@ -8,7 +8,7 @@
   },
   "headers": [
     {
-      "source": "/(app\\.bdc4a344\\.js|styles\\.faa10a4e\\.css)",
+      "source": "/(app\\.1b74a13b\\.js|styles\\.ef0213c1\\.css)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -30,6 +30,14 @@
         {
           "key": "Content-Security-Policy-Report-Only",
           "value": "default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
         }
       ]
     }
@@ -40,12 +48,12 @@
       "destination": "/api/index.py?__vercel_path=/api/$1"
     },
     {
-      "source": "/app.bdc4a344.js",
-      "destination": "/static/app.js"
+      "source": "/app.1b74a13b.js",
+      "destination": "/static/app.1b74a13b.js"
     },
     {
-      "source": "/styles.faa10a4e.css",
-      "destination": "/static/styles.css"
+      "source": "/styles.ef0213c1.css",
+      "destination": "/static/styles.ef0213c1.css"
     },
     {
       "source": "/app.js",

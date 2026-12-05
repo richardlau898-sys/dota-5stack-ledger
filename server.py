@@ -16,7 +16,9 @@ import datetime
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
@@ -35,6 +37,7 @@ from ai_coach_engine import (
     call_llm_coach_review,
     call_llm_pregame_coach,
     call_nano_banana_poster_art,
+    coaching_side,
     get_llm_status_safe,
 )
 from cloud_store import (
@@ -161,6 +164,7 @@ def is_match_already_analyzed(match_id: Any) -> bool:
 
 
 _RECENT_MATCHES_CACHE: Dict[int, Dict[str, Any]] = {}
+_RECENT_MATCHES_CACHE_MAX = 256
 
 
 def fetch_recent_matches_formatted(
@@ -400,6 +404,12 @@ def fetch_recent_matches_formatted(
             "items": out,
             "from_network": fetched_from_network,
         }
+        # 任何人都能用不同的数字 account_id 往这里加条目，留最近用过的 256 个
+        if len(_RECENT_MATCHES_CACHE) > _RECENT_MATCHES_CACHE_MAX:
+            for old_key, _ in sorted(_RECENT_MATCHES_CACHE.items(), key=lambda kv: kv[1].get("ts", 0))[
+                : len(_RECENT_MATCHES_CACHE) - _RECENT_MATCHES_CACHE_MAX
+            ]:
+                _RECENT_MATCHES_CACHE.pop(old_key, None)
     return out
 
 
@@ -422,16 +432,22 @@ def _hydrate_grok_from_caches(
     """Attach the newest grok_coaching from /tmp, reports/coaching-*.json, or Supabase Cloud DB if report lacks it."""
     if not isinstance(report, dict):
         return report
-    if _has_complete_grok_coaching(report.get("grok_coaching")):
-        return report
-
     side = report.get("focus_side") or "dire"
+    if _has_complete_grok_coaching(report.get("grok_coaching")):
+        # 已有的判词属于本方才直接用；是对方阵营的（例如本方阵营判定变了）就丢掉重新找
+        if coaching_side(report["grok_coaching"]) in (None, side):
+            return report
+        report.pop("grok_coaching", None)
+
     for cdir in (_get_tmp_reports_dir(), REPORTS_DIR):
         for s_candidate in (side, "radiant", "dire"):
             cf = cdir / f"coaching-{match_id}-{s_candidate}.json"
             if cf.exists():
                 try:
                     c_data = json.loads(cf.read_text(encoding="utf-8"))
+                    # 文件里的阵营和本方不一致（例如只有对方的判词）时不用
+                    if coaching_side(c_data) not in (None, side):
+                        continue
                     if isinstance(c_data, dict) and isinstance(c_data.get("players"), list) and len(c_data["players"]) >= 5:
                         report["grok_coaching"] = c_data
                         if _has_complete_grok_coaching(c_data):
@@ -444,6 +460,8 @@ def _hydrate_grok_from_caches(
             cloud_rep = cloud_fetch_match_report(match_id, persist_tmp=False)
             if isinstance(cloud_rep, dict) and isinstance(cloud_rep.get("grok_coaching"), dict):
                 c_gc = cloud_rep["grok_coaching"]
+                if coaching_side(c_gc) not in (None, side):
+                    return report
                 if _has_complete_grok_coaching(c_gc) or not report.get("grok_coaching"):
                     report["grok_coaching"] = c_gc
         except Exception:
@@ -574,6 +592,37 @@ def check_team_token_auth(
     if not hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
         return False, 401, "车队口令无效，请核对后重试"
     return True, 200, ""
+
+
+def is_team_token_fail_open() -> bool:
+    """本地开发模式：没配 TEAM_TOKEN、又不在 Vercel 上，check_team_token_auth 不带口令也放行写操作。"""
+    ok, _, _ = check_team_token_auth("")
+    return ok
+
+
+_HOST_HEADER_RE = re.compile(r"(\[[^\]]*\]|[^:\[\]]+)(?::\d{1,5})?")
+_LOCALHOST_NAME_RE = re.compile(r"(?:[a-z0-9_-]+\.)*localhost")
+
+
+def is_local_or_ip_host(host_header: str) -> bool:
+    """Host 是 localhost、*.localhost、IPv4 字面量或方括号里的 IPv6 字面量（端口可有可无）。
+
+    DNS rebinding 要靠攻击者控制的域名解析，这几种写法外部 DNS 改不了指向。
+    """
+    m = _HOST_HEADER_RE.fullmatch((host_header or "").strip().lower())
+    if not m:
+        return False
+    name = m.group(1)
+    try:
+        if name.startswith("["):
+            ipaddress.IPv6Address(name[1:-1])
+            return True
+        if _LOCALHOST_NAME_RE.fullmatch(name):
+            return True
+        ipaddress.IPv4Address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def match_has_roster_player(
@@ -761,7 +810,10 @@ def get_or_build_match_report(
             if fallback_unparsed_rep:
                 return sanitize_report_mixed_english(fallback_unparsed_rep)
             if stale_cached_rep:
-                return sanitize_report_mixed_english(stale_cached_rep)
+                # 重算失败只能返回旧版本报告，和只读路径一样标 stale
+                stale_out = sanitize_report_mixed_english(stale_cached_rep)
+                stale_out["stale"] = True
+                return stale_out
             raise
 
     if not already_analyzed and raw_match and not match_has_roster_player(raw_match, roster, allow_anonymous=True):
@@ -770,12 +822,17 @@ def get_or_build_match_report(
     report = analyze_match_data(raw_match, roster, focus_account_id=aid)
 
     # Preserve existing deep Grok coaching from cache only (GET/build never calls LLM; only POST /api/llm_review does)
+    # 只沿用和新报告本方阵营一致的旧判词（旧文件没有 side 时按 slot 判断，再不行看旧报告的 focus_side）
+    new_focus_side = report.get("focus_side") or "dire"
     existing_grok = None
     for jc in (tmp_json_cache, json_cache):
         if jc.exists():
             try:
                 old_d = json.loads(jc.read_text(encoding="utf-8"))
                 if isinstance(old_d, dict) and _has_complete_grok_coaching(old_d.get("grok_coaching")):
+                    old_side = coaching_side(old_d["grok_coaching"]) or old_d.get("focus_side")
+                    if old_side not in (None, new_focus_side):
+                        continue
                     existing_grok = old_d["grok_coaching"]
                     break
             except Exception:
@@ -870,6 +927,8 @@ _CLIENT_ERROR_WHITELIST: Dict[str, str] = {
     "TASK_NOT_FOUND": "未找到对应的判词任务",
     "AUTH_REQUIRED": "需要车队口令（X-Team-Token）验证，请在设置中填写后重试",
     "TOKEN_NOT_CONFIGURED": "服务端未配置 TEAM_TOKEN，已拒绝写入与算力操作",
+    "CROSS_SITE_REQUEST": "跨站请求已拒绝：重新分析只能在本站页面里发起",
+    "HOST_NOT_ALLOWED": "未配置 TEAM_TOKEN 时只能用 localhost 或 IP 地址访问；要用域名访问，请先设置 TEAM_TOKEN",
     "BAD_REQUEST": "请求参数格式无效，请检查后重试",
     "FORBIDDEN": "该比赛不在车队花名册范围内，拒绝操作",
     "NOT_FOUND": "未找到请求的资源",
@@ -1096,6 +1155,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Robots-Tag", "noindex")
         self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1114,6 +1175,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", f"public, max-age={max_age}, s-maxage={max_age * 3}")
         self.send_header("X-Robots-Tag", "noindex")
         self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1193,6 +1256,9 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         has_token = self._has_provided_valid_token()
 
         try:
+            if self._reject_untrusted_host():
+                return
+
             if path == "/favicon.ico":
                 self.send_response(204)
                 self.send_header("Cache-Control", "public, max-age=86400")
@@ -1314,6 +1380,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 force = (qs.get("refresh") or ["0"])[0] == "1"
                 analyze_now = (qs.get("analyze") or ["0"])[0] == "1"
                 if force or analyze_now:
+                    if self._reject_cross_site_get():
+                        return
                     if not self._require_team_token():
                         return
                 aid_str = _normalize_optional_account_param((qs.get("account_id") or [""])[0])
@@ -1443,7 +1511,7 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                         rel = "styles.css"
                         is_hashed_asset = True
                 file_path = (STATIC_DIR / rel).resolve()
-                if not str(file_path).startswith(str(STATIC_DIR.resolve())):
+                if not str(file_path).startswith(str(STATIC_DIR.resolve()) + os.sep):
                     self._send_json({"ok": False, "error": "拒绝访问该路径"}, status=403)
                     return
 
@@ -1460,7 +1528,11 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             content = file_path.read_bytes()
             etag = f'"{hashlib.sha256(content).hexdigest()[:16]}"'
             is_static_bundle = file_path.suffix.lower() in (".js", ".css") and is_hashed_asset
-            cache_ctrl = "public, max-age=31536000, immutable" if is_static_bundle else "no-cache"
+            # s-maxage 让 Vercel 的 CDN 也缓存（只写 max-age 时 CDN 不缓存函数的返回，每次都要跑一遍函数）。
+            # 文件名带内容指纹，内容变了名字就变；每次部署 Vercel 也会清掉 CDN 缓存。
+            cache_ctrl = (
+                "public, max-age=31536000, s-maxage=31536000, immutable" if is_static_bundle else "no-cache"
+            )
 
             inm = (self.headers.get("If-None-Match") or "").strip() if hasattr(self, "headers") and self.headers else ""
             if inm and inm == etag:
@@ -1469,6 +1541,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
                 self.send_header("X-Robots-Tag", "noindex")
                 self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
                 self.end_headers()
                 return
 
@@ -1491,6 +1565,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("X-Robots-Tag", "noindex")
             self.send_header("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY_VALUE)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(wire_body)
 
@@ -1515,10 +1591,69 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _reject_untrusted_host(self) -> bool:
+        """本地没配 TEAM_TOKEN 时挡住 DNS rebinding。返回 True 表示已经拒绝并回复。
+
+        攻击者把自己的域名改指向 127.0.0.1 以后，页面和本机 server.py 同源（Origin 等于 Host），
+        跨站检查拦不住；但 Host 一定是那个域名。所以这时只接受 localhost 和 IP 字面量。
+        配了 TEAM_TOKEN（线上）靠口令挡，不看 Host。没有 Host 头的请求不是浏览器发的，放行。
+        """
+        if not is_team_token_fail_open():
+            return False
+        headers = getattr(self, "headers", None) or {}
+        host = str(headers.get("Host") or "").strip()
+        if not host or is_local_or_ip_host(host):
+            return False
+        self._send_json(
+            {"ok": False, "error_code": "HOST_NOT_ALLOWED", "error": _CLIENT_ERROR_WHITELIST["HOST_NOT_ALLOWED"]},
+            status=403,
+        )
+        return True
+
+    def _reject_cross_site_get(self) -> bool:
+        """挡住别的网站让浏览器发来的、会重建并写报告的 GET。返回 True 表示已经拒绝并回复。
+
+        <img src> 这类跨站 GET 不带 Origin，只能看浏览器加的 Sec-Fetch-Site：
+        cross-site 和 same-site（同站但不同源）都拒绝。没有这个头的是 curl 和脚本，放行。
+        """
+        headers = getattr(self, "headers", None) or {}
+        fetch_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site in ("cross-site", "same-site"):
+            self._send_json(
+                {"ok": False, "error_code": "CROSS_SITE_REQUEST", "error": _CLIENT_ERROR_WHITELIST["CROSS_SITE_REQUEST"]},
+                status=403,
+            )
+            return True
+        return False
+
+    def _reject_cross_site_post(self) -> bool:
+        """挡住别的网站替浏览器发来的 POST（CSRF）。返回 True 表示已经拒绝并回复。
+
+        本地没配 TEAM_TOKEN 时写操作是放开的，恶意网页可以用自动提交的表单打到本机的 server.py，
+        花大模型额度、改 roster.json、写生产 Supabase。浏览器跨站提交表单只能用下面三种 Content-Type，
+        而且一定带 Origin；本站前端的 POST 都是同源的 application/json（或没有请求体）。
+        """
+        ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype in ("application/x-www-form-urlencoded", "multipart/form-data", "text/plain"):
+            self._send_json({"ok": False, "error": "请求格式不对：只接受 JSON"}, status=415)
+            return True
+        origin = str(self.headers.get("Origin") or "").strip()
+        host = str(self.headers.get("Host") or "").strip().lower()
+        if origin and host:
+            origin_host = urllib.parse.urlparse(origin).netloc.lower()
+            if origin == "null" or origin_host != host:
+                self._send_json({"ok": False, "error": "跨站请求已拒绝"}, status=403)
+                return True
+        return False
+
     def do_POST(self) -> None:
         path, qs = self._resolve_path_and_qs()
 
         try:
+            if self._reject_untrusted_host():
+                return
+            if self._reject_cross_site_post():
+                return
             if not self._require_team_token():
                 return
 
@@ -1632,12 +1767,28 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 if raw_target is None or str(raw_target).strip() == "":
                     self._send_json({"ok": False, "error": "请输入目标数值"}, status=400)
                     return
-                target_val = round(float(raw_target), 2)
+                # true/false 会被 float() 当成 1.0/0.0
+                if isinstance(raw_target, bool):
+                    self._send_json({"ok": False, "error": "目标数值格式不正确"}, status=400)
+                    return
+                try:
+                    target_val = round(float(raw_target), 2)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "error": "目标数值格式不正确"}, status=400)
+                    return
+                except OverflowError:
+                    # JSON 里几百位的整数转 float 会溢出
+                    self._send_json({"ok": False, "error": "目标数值超出范围"}, status=400)
+                    return
+                # NaN / inf 写进去以后 /api/init 会输出 NaN，所有人的首页都解析失败
+                if not math.isfinite(target_val) or abs(target_val) > 100000:
+                    self._send_json({"ok": False, "error": "目标数值超出范围"}, status=400)
+                    return
                 default_dir, label_fn = allowed_metrics[metric]
                 direction = str(body.get("direction") or default_dir)
                 if direction not in ("min", "max"):
                     direction = default_dir
-                label_zh = str(body.get("label_zh") or label_fn(target_val))
+                label_zh = str(body.get("label_zh") or label_fn(target_val))[:60]
                 goal_obj = {
                     "metric": metric,
                     "direction": direction,

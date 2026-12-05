@@ -358,14 +358,17 @@ class TestT32UnparsedMatch500(unittest.TestCase):
         )
         self.assertIsInstance(fixes_by_side.get("dire"), list)
 
-        with tempfile.TemporaryDirectory() as ledger_dir:
-            ldir = Path(ledger_dir)
-            (ldir / "match_8646427108.json").write_text(
-                json.dumps(rep, ensure_ascii=False), encoding="utf-8"
-            )
-            with patch.object(cloud_store, "cloud_fetch_match_players", return_value=[]):
-                ledger = draft_and_phase_coach.build_squad_history_ledger(ldir, self.roster, [])
-            self.assertEqual(len(ledger.get("analyzed_matches") or []), 1)
+        # 原报告没有本方视角，总账跳过（T4-2）；补上本方阵营后总账要能安全读取 available=false 的分节
+        for team_side, expected in ((None, 0), (rep.get("focus_side"), 1)):
+            rep_l = dict(rep, user_team_side=team_side, has_team_perspective=team_side is not None)
+            with tempfile.TemporaryDirectory() as ledger_dir:
+                ldir = Path(ledger_dir)
+                (ldir / "match_8646427108.json").write_text(
+                    json.dumps(rep_l, ensure_ascii=False), encoding="utf-8"
+                )
+                with patch.object(cloud_store, "cloud_fetch_match_players", return_value=[]):
+                    ledger = draft_and_phase_coach.build_squad_history_ledger(ldir, self.roster, [])
+                self.assertEqual(len(ledger.get("analyzed_matches") or []), expected)
 
     def test_4_frontend_renders_need_parse_replay_across_all_unparsed_sections(self) -> None:
         """前端渲染未解析比赛 8646427108 时，摘要/时间轴/阶段/显微镜各未解析分节均显示'需要先解析录像'"""
