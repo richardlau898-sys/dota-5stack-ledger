@@ -1,0 +1,45 @@
+name: Auto analyze squad matches
+
+# 每 2 小时检查一次花名册成员最近的组排比赛，没分析过的让线上站点分析并存库。
+# 需要仓库 Secret TEAM_TOKEN（和网站上填的车队口令相同）。没配时只检查、不分析。
+# 有任何失败（口令被拒、带口令的请求被重定向、网络或线上出错、OpenDota 账号拉不到）都会报红，汇总 JSON 先打印。
+# 站点地址取仓库变量 PUBLIC_APP_URL；带口令的请求不跟随重定向，站点换了地址要改这个变量。
+on:
+  schedule:
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "检查最近几天的比赛"
+        default: "3"
+      max_analyses:
+        description: "本轮最多分析几场"
+        default: "6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-analyze
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Analyze new squad matches
+        env:
+          TEAM_TOKEN: ${{ secrets.TEAM_TOKEN }}
+          SITE_URL: ${{ vars.PUBLIC_APP_URL || 'https://dota-ai-analyst.vercel.app' }}
+          DAYS: ${{ inputs.days || '3' }}
+          MAX_ANALYSES: ${{ inputs.max_analyses || '6' }}
+        run: python3 tools/auto_analyze.py --days "$DAYS" --max-analyses "$MAX_ANALYSES"
