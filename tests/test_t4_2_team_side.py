@@ -6,7 +6,7 @@ T4-2 · 本方阵营判定 回归测试：
 3. 场上没有任何花名册成员（或成员都隐藏了战绩）时，报告标记 has_team_perspective=False，
    user_team_side / user_won 为 None。
 4. 总账与时长/连打统计跳过没有本方视角的比赛（本地报告与 Supabase match_players 两条路径）。
-5. 前端渲染没有本方视角的报告不报错。
+5. 前端渲染没有本方视角的报告不报错（防崩溃守护，main 上也通过，见 test_6 注释）。
 样本：reports/raw_9046276667.json（我方 5 人在夜魇）、raw_8774383260.json（无花名册成员）、
 raw_8646427108.json（9 名匿名玩家）。分边场景由真实样本改 account_id 得到，走完整的 analyze_match_data。
 """
@@ -160,6 +160,9 @@ class TestT42TeamSide(unittest.TestCase):
         self.assertEqual(ids, [9046276667], f"match_players 里没有花名册成员的比赛不能进总账：{ids}")
 
     def test_6_frontend_renders_report_without_team_perspective(self):
+        # 只是防崩溃的守护测试，在 main 上也会通过：前端不读 has_team_perspective，
+        # 这份报告在 main 和本分支渲染出的页面只有推塔数（T4-3）不同。
+        # 要让它在 main 上失败，需要新增「没有本方视角」的界面提示，不在这次修复范围内。
         rep = _build(_load_raw(8774383260))
         out = render_report_in_node(rep)
         self.assertIsNone(out["thrown"], out["thrown"])

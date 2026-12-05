@@ -178,3 +178,23 @@ def render_report_in_node(report: Dict[str, Any]) -> Dict[str, Any]:
             check=True,
         )
     return json.loads(proc.stdout)
+
+
+def eval_app_js_in_node(report: Dict[str, Any], snippet: str) -> Any:
+    """在同一个 node 沙箱里载入 static/app.js 和报告，执行一段 JS（可用 sandbox、rep），返回它写出的 JSON。
+    snippet 需要自己调用 process.stdout.write(JSON.stringify(...))。"""
+    import subprocess
+    import tempfile
+
+    script = _NODE_RENDER_SCRIPT.split("rep._loaded_parts")[0] + snippet
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        rep_file = pathlib.Path(tmp_dir) / "report.json"
+        rep_file.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.run(
+            ["node", "-e", script, str(rep_file)],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    return json.loads(proc.stdout)

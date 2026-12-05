@@ -411,9 +411,14 @@ function findGrokPlayerEntry(p, report = state.currentReport) {
     return null;
   }
   // 先按 slot 对人；没有任何条目是这个 slot 时才按位置/英雄找（引擎位置和判词位置可能不同）
-  const bySlot = grokPlayers.find(
-    (gp) => gp && gp.slot !== undefined && gp.slot !== null && Number(gp.slot) === Number(p.player_slot)
-  );
+  // 报告选手用 player_slot，阶段面板选手用 slot；值为空时不按 slot 找（Number(null) 会变成 0）
+  const rawSlot = p.player_slot ?? p.slot;
+  const pSlot = rawSlot === undefined || rawSlot === null || rawSlot === "" ? NaN : Number(rawSlot);
+  const bySlot = Number.isFinite(pSlot)
+    ? grokPlayers.find(
+        (gp) => gp && gp.slot !== undefined && gp.slot !== null && gp.slot !== "" && Number(gp.slot) === pSlot
+      )
+    : null;
   if (bySlot) return bySlot;
   const heroShort = String(p.hero_short_zh || p.hero_name || "");
   return (
@@ -1315,9 +1320,12 @@ function getCanonicalSideRanking(report, targetSide = null) {
   });
 
   const isUnparsedReport = report?.is_parsed === false;
+  // 放弃比赛的玩家不分锅、不进分锅排名
+  const isAbandoned = (p) => Boolean(p && p.abandoned === true);
+  const blameCandidates = own.filter((p) => !isAbandoned(p));
   const blameMap = new Map();
   own.forEach((p) => {
-    if (isUnparsedReport) {
+    if (isUnparsedReport || isAbandoned(p)) {
       blameMap.set(Number(p.player_slot), null);
       return;
     }
@@ -1325,6 +1333,17 @@ function getCanonicalSideRanking(report, targetSide = null) {
     const val = !ownWon && gp && gp.grok_share_pct != null ? gp.grok_share_pct : p.blame_share_pct;
     blameMap.set(Number(p.player_slot), val != null ? Number(Number(val).toFixed(1)) : null);
   });
+  if (!ownWon && !isUnparsedReport && blameCandidates.length < own.length) {
+    // AI 判词也给放弃比赛的玩家分了锅：其余队友的分锅按 100% 重新分配
+    const stayVals = blameCandidates.map((p) => blameMap.get(Number(p.player_slot)));
+    const stayTotal = stayVals.reduce((acc, v) => acc + (v != null ? Number(v) : 0), 0);
+    if (stayTotal > 0 && stayVals.every((v) => v != null)) {
+      blameCandidates.forEach((p) => {
+        const slotNum = Number(p.player_slot);
+        blameMap.set(slotNum, Number(((Number(blameMap.get(slotNum)) * 100) / stayTotal).toFixed(1)));
+      });
+    }
+  }
 
   let contribOrder = [];
   if (Array.isArray(backendRank?.contrib_order_slots) && backendRank.contrib_order_slots.length) {
@@ -1343,10 +1362,12 @@ function getCanonicalSideRanking(report, targetSide = null) {
 
   let blameOrder = [];
   if (Array.isArray(backendRank?.blame_order_slots) && backendRank.blame_order_slots.length) {
-    blameOrder = backendRank.blame_order_slots.map((slot) => bySlot.get(Number(slot))).filter(Boolean);
+    blameOrder = backendRank.blame_order_slots
+      .map((slot) => bySlot.get(Number(slot)))
+      .filter((p) => p && !isAbandoned(p));
   }
-  if (blameOrder.length !== own.length) {
-    blameOrder = [...own].sort(
+  if (blameOrder.length !== blameCandidates.length) {
+    blameOrder = [...blameCandidates].sort(
       (a, b) =>
         (Number(a.blame_rank || 0) && Number(b.blame_rank || 0)
           ? Number(a.blame_rank) - Number(b.blame_rank)
@@ -1355,6 +1376,8 @@ function getCanonicalSideRanking(report, targetSide = null) {
         (getHeroScore100(a, report) ?? 999) - (getHeroScore100(b, report) ?? 999)
     );
   }
+  // 放弃比赛的玩家排在最后（仍保留复盘卡片，分锅为空）
+  blameOrder = blameOrder.concat(own.filter(isAbandoned));
 
   const mvpPlayer =
     (backendRank?.mvp_slot !== undefined ? bySlot.get(Number(backendRank.mvp_slot)) : null) ||
@@ -4013,17 +4036,13 @@ function renderKeyNumbersFactCheckSection(report) {
     (side === "radiant" && Boolean(report.radiant_win)) ||
     (side === "dire" && !report.radiant_win);
   const sortedOwn = [...own].sort((a, b) => (a.pos || 9) - (b.pos || 9));
-  const grokByPos = new Map();
-  const grokReviews =
-    report.grok_coaching?.players || report.grok_coaching?.player_reviews || [];
-  grokReviews.forEach((gr) => {
-    if (gr.pos) grokByPos.set(Number(gr.pos), gr);
-  });
+  const ownBlameMap = getCanonicalSideRanking(report, side).blameMap;
 
   // 1. Build 5-player Key Numbers Table Rows (with accurate field mapping + item icons + skill build)
   const numberRowsHtml = sortedOwn
     .map((p) => {
-      const gr = grokByPos.get(Number(p.pos));
+      // 和其它面板一样：判词先按 slot 对人，并检查判词阵营
+      const gr = findGrokPlayerEntry(p, report);
       const rawScore =
         gr?.grok_score ??
         gr?.grok_score_100 ??
@@ -4031,11 +4050,10 @@ function renderKeyNumbersFactCheckSection(report) {
         (p.rating_score != null ? Math.round(Number(p.rating_score) * 10) : null) ??
         (p.mvp_score != null ? Math.round(Number(p.mvp_score)) : null);
       const scoreVal = rawScore != null ? Math.max(15, Math.min(99, Number(rawScore))) : null;
+      // 败局分锅取统一排名里的值（未解析为空；放弃比赛的玩家为空，其余队友已按 100% 重新分配）
       const sharePct = won
         ? gr?.grok_share_pct ?? p.contrib_share_pct ?? null
-        : report.is_parsed === false
-        ? null
-        : gr?.grok_share_pct ?? p.blame_share_pct ?? null;
+        : ownBlameMap.get(Number(p.player_slot)) ?? null;
 
       const pa = p.playstyle_archetype_audit || p.playstyle_audit || {};
       const dba = p.damage_and_build_audit || {};
@@ -15773,7 +15791,7 @@ function renderSquadLedgerSection(squadLedger) {
     <div class="squad-summary-banner">
       <div class="squad-summary-text">
         <strong>📂 五黑车队跨局荣耀与复盘总账：</strong>
-        历史头号主力 <b style="color:var(--green-light);">${escapeHtml(topCarryMember?.personaname || "—")}</b>（场均评分 ${topCarryMember?.avg_rating || 0} · 拿过 ${topCarryMember?.mvp_count || 0} 次全场 MVP） ｜ ${isRoastSq ? "败局背锅王" : "败局重点复盘对象"} <b style="color:var(--red-light);">${escapeHtml(topCulpritMember?.personaname || "—")}</b>（${isRoastSq ? "败局头号战犯" : "败局主要责任"} ${topCulpritMember?.culprit_count || 0} 次 · 场均${sqBlameWord} ${topCulpritMember?.avg_blame_pct || 0}%）
+        历史头号主力 <b style="color:var(--green-light);">${escapeHtml(topCarryMember?.personaname || "—")}</b>（场均评分 ${topCarryMember?.avg_rating || 0} · 拿过 ${topCarryMember?.mvp_count || 0} 次全场 MVP） ｜ ${isRoastSq ? "败局背锅王" : "败局重点复盘对象"} <b style="color:var(--red-light);">${escapeHtml(topCulpritMember?.personaname || "—")}</b>（${isRoastSq ? "败局头号战犯" : "败局主要责任"} ${topCulpritMember?.culprit_count || 0} 次 · 场均${sqBlameWord} ${topCulpritMember?.avg_blame_pct != null ? `${topCulpritMember.avg_blame_pct}%` : "无数据"}）
       </div>
       <div class="squad-summary-pills">
         <span class="squad-pill">近期组排开黑：${partySum.party_games || 0}局 (${partySum.party_win_rate || 0}%胜率)</span>

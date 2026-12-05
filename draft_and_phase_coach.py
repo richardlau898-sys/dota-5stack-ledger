@@ -2940,13 +2940,25 @@ def build_squad_history_ledger(
                 raw_r = float(pl.get("rating_score_100") or pl.get("rating_score") or 60.0)
                 return raw_r * 10.0 if raw_r <= 10.5 else raw_r
 
-            def _eff_share(pl: Dict[str, Any]) -> float:
+            def _raw_share(pl: Dict[str, Any]) -> float:
                 gp = _grok_entry(pl)
                 if gp and gp.get("grok_share_pct") is not None:
                     return float(gp["grok_share_pct"])
                 return float((pl.get("contrib_share_pct") if won else pl.get("blame_share_pct")) or 20.0)
 
             blame_candidates = [x for x in own_list if not x.get("abandoned")]
+            # 败局里有人放弃比赛：判词也给他分了锅，其余队友的分锅按 100% 重新分配
+            stay_norm = None
+            if not won and blame_candidates and len(blame_candidates) < len(own_list):
+                stay_total = sum(_raw_share(x) for x in blame_candidates)
+                if stay_total > 0:
+                    stay_norm = 100.0 / stay_total
+
+            def _eff_share(pl: Dict[str, Any]) -> float:
+                if stay_norm is not None and not pl.get("abandoned"):
+                    return _raw_share(pl) * stay_norm
+                return _raw_share(pl)
+
             if won:
                 sorted_contrib = sorted(
                     own_list,
@@ -3034,7 +3046,11 @@ def build_squad_history_ledger(
                 "party_size": eff_party_size,
                 "party_label": eff_party_label,
                 "my_grok_score": int(round(_eff_score(me_p))) if me_p else None,
-                "my_grok_share_pct": (round(_eff_share(me_p), 1) if (won or is_parsed_rep) else None) if me_p else None,
+                "my_grok_share_pct": (
+                    (round(_eff_share(me_p), 1) if (won or is_parsed_rep) else None)
+                    if me_p and (won or not me_p.get("abandoned"))
+                    else None
+                ),
                 "mvp_hero": mvp_p.get("hero_short_zh") or "",
                 "mvp_img": mvp_p.get("hero_img") or "",
                 "mvp_player": mvp_p.get("personaname") or "",
@@ -3095,6 +3111,7 @@ def build_squad_history_ledger(
                         "games": 0,
                         "wins": 0,
                         "total_blame_pct": 0.0,
+                        "blame_games": 0,
                         "total_contrib_pct": 0.0,
                         "total_rating": 0.0,
                         "mvp_count": 0,
@@ -3124,12 +3141,17 @@ def build_squad_history_ledger(
                 p_sc100 = _eff_score(p)
                 p_sh = _eff_share(p)
                 gp_cur = _grok_entry(p) or {}
+                # 败局里放弃比赛的成员不分锅：这局不计入场均分锅
+                blame_excluded = (not won) and bool(p.get("abandoned"))
                 if won:
                     st["wins"] += 1
                     st["total_contrib_pct"] += p_sh
                     st["total_blame_pct"] += float(p.get("blame_share_pct") or 12.0)
-                else:
+                    st["blame_games"] += 1
+                elif not blame_excluded:
                     st["total_blame_pct"] += p_sh
+                    st["blame_games"] += 1
+                if not won:
                     st["total_contrib_pct"] += float(p.get("contrib_share_pct") or 18.0)
                 st["total_rating"] += p_sc100
                 if int(p.get("player_slot", -1)) == int(mvp_p.get("player_slot", -2)):
@@ -3158,7 +3180,8 @@ def build_squad_history_ledger(
                 if won:
                     pm["wins"] += 1
                 pm["rating_sum"] += p_sc100
-                pm["share_sum"] += p_sh
+                if not blame_excluded:
+                    pm["share_sum"] += p_sh
                 pm["heroes"].append(p.get("hero_short_zh") or "")
 
                 # Support duty / greedy itemization audit vs Core choke audit (structured fields only)
@@ -3307,7 +3330,7 @@ def build_squad_history_ledger(
     squad_members_rank = []
     for st in member_stats.values():
         g = max(1, st["games"])
-        avg_blame = round(st["total_blame_pct"] / g, 1)
+        avg_blame = round(st["total_blame_pct"] / st["blame_games"], 1) if st.get("blame_games") else None
         avg_contrib = round(st["total_contrib_pct"] / g, 1)
         avg_rating = round(st["total_rating"] / g, 1)
         win_rate = round((st["wins"] / g) * 100, 1)

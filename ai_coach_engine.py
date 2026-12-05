@@ -1627,6 +1627,13 @@ def select_match_mvp_and_culprit(
                     p["contrib_share_pct"] = round(float(gp["grok_share_pct"]), 1)
                 elif not unparsed and not p.get("abandoned"):
                     p["blame_share_pct"] = round(float(gp["grok_share_pct"]), 1)
+        if not side_won and not unparsed and any(p.get("abandoned") for p in team_players):
+            # AI 判词也给放弃比赛的玩家分了锅；把其余队友的分锅按 100% 重新分配
+            stayers = [p for p in team_players if not p.get("abandoned")]
+            stay_total = sum(float(p.get("blame_share_pct") or 0) for p in stayers)
+            if stay_total > 0 and all(p.get("blame_share_pct") is not None for p in stayers):
+                for p in stayers:
+                    p["blame_share_pct"] = round(float(p["blame_share_pct"]) * 100.0 / stay_total, 1)
 
         if side_won:
             by_contrib = sorted(
@@ -4183,13 +4190,16 @@ def build_dota_poster_art_prompt(
 
     # Find Grok entry & score
     gc = report.get("grok_coaching") or {}
-    gp = next(
-        (
-            g for g in (gc.get("players") or [])
-            if isinstance(g, dict) and (g.get("slot") == p.get("player_slot") or int(g.get("pos") or 0) == pos)
-        ),
-        {},
-    )
+    gc_side = coaching_side(gc)
+
+    def _poster_grok_entry(px: Dict[str, Any]) -> Dict[str, Any]:
+        # 先按 slot 对人，再按位置/英雄；判词属于对方阵营时不用
+        px_slot = px.get("player_slot")
+        if gc_side and isinstance(px_slot, int) and gc_side != ("radiant" if px_slot < 128 else "dire"):
+            return {}
+        return find_coaching_entry(gc.get("players") or [], px_slot, px.get("pos"), px.get("hero_short_zh")) or {}
+
+    gp = _poster_grok_entry(p)
     sc100 = int(gp.get("grok_score") or round(float(p.get("mvp_score") or 75)))
 
     # Victims killed by this player
@@ -4224,13 +4234,7 @@ def build_dota_poster_art_prompt(
 
     # Compute team rank by Grok score & share
     def _p_score(px: Dict[str, Any]) -> int:
-        gpx = next(
-            (
-                g for g in (gc.get("players") or [])
-                if isinstance(g, dict) and (g.get("slot") == px.get("player_slot") or int(g.get("pos") or 0) == int(px.get("pos") or 0))
-            ),
-            {},
-        )
+        gpx = _poster_grok_entry(px)
         return int(gpx.get("grok_score") or round(float(px.get("mvp_score") or 70)))
 
     own_sorted_desc = sorted(own_players, key=_p_score, reverse=True)
