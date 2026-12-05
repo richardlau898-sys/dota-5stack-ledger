@@ -79,8 +79,10 @@ class TestR42WarmPaletteContrast(unittest.TestCase):
                 f"styles.css 中仍残留冷紫/蓝字面量颜色 {ch}",
             )
 
-        # 删除 15 行 --ws-* 定义并原处替换，文件总行数应少于修改前的 10103 行
-        self.assertLess(len(css_text.splitlines()), 10103)
+        # 原处替换、不在末尾叠一层覆盖：整个文件只有一个 :root，调色板变量只在这里定义。
+        # （原来用「总行数少于 10103」判断，别的样式改动一多就会误报。）
+        self.assertEqual(len(re.findall(r"(?m)^\s*:root\s*\{", css_text)), 1, "styles.css 里出现了第二个 :root 覆盖层")
+        self.assertEqual(len(re.findall(r"--line-soft\s*:", css_text)), 1, "--line-soft 在 :root 之外又被定义了一次")
 
     def test_3_wcag_contrast_text_and_muted_at_least_4_5(self):
         """R4-2: 正文文字 (--text, --muted) 与各层背景 (--bg, --panel, --panel-2, --panel-3) 对比度 >= 4.5:1。"""
