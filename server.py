@@ -16,6 +16,7 @@ import datetime
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import mimetypes
@@ -584,6 +585,37 @@ def check_team_token_auth(
     return True, 200, ""
 
 
+def is_team_token_fail_open() -> bool:
+    """本地开发模式：没配 TEAM_TOKEN、又不在 Vercel 上，check_team_token_auth 不带口令也放行写操作。"""
+    ok, _, _ = check_team_token_auth("")
+    return ok
+
+
+_HOST_HEADER_RE = re.compile(r"(\[[^\]]*\]|[^:\[\]]+)(?::\d{1,5})?")
+_LOCALHOST_NAME_RE = re.compile(r"(?:[a-z0-9_-]+\.)*localhost")
+
+
+def is_local_or_ip_host(host_header: str) -> bool:
+    """Host 是 localhost、*.localhost、IPv4 字面量或方括号里的 IPv6 字面量（端口可有可无）。
+
+    DNS rebinding 要靠攻击者控制的域名解析，这几种写法外部 DNS 改不了指向。
+    """
+    m = _HOST_HEADER_RE.fullmatch((host_header or "").strip().lower())
+    if not m:
+        return False
+    name = m.group(1)
+    try:
+        if name.startswith("["):
+            ipaddress.IPv6Address(name[1:-1])
+            return True
+        if _LOCALHOST_NAME_RE.fullmatch(name):
+            return True
+        ipaddress.IPv4Address(name)
+        return True
+    except ValueError:
+        return False
+
+
 def match_has_roster_player(
     raw_or_report: Dict[str, Any],
     roster: Dict[str, Any],
@@ -878,6 +910,8 @@ _CLIENT_ERROR_WHITELIST: Dict[str, str] = {
     "TASK_NOT_FOUND": "未找到对应的判词任务",
     "AUTH_REQUIRED": "需要车队口令（X-Team-Token）验证，请在设置中填写后重试",
     "TOKEN_NOT_CONFIGURED": "服务端未配置 TEAM_TOKEN，已拒绝写入与算力操作",
+    "CROSS_SITE_REQUEST": "跨站请求已拒绝：重新分析只能在本站页面里发起",
+    "HOST_NOT_ALLOWED": "未配置 TEAM_TOKEN 时只能用 localhost 或 IP 地址访问；要用域名访问，请先设置 TEAM_TOKEN",
     "BAD_REQUEST": "请求参数格式无效，请检查后重试",
     "FORBIDDEN": "该比赛不在车队花名册范围内，拒绝操作",
     "NOT_FOUND": "未找到请求的资源",
@@ -1205,6 +1239,9 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         has_token = self._has_provided_valid_token()
 
         try:
+            if self._reject_untrusted_host():
+                return
+
             if path == "/favicon.ico":
                 self.send_response(204)
                 self.send_header("Cache-Control", "public, max-age=86400")
@@ -1326,6 +1363,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 force = (qs.get("refresh") or ["0"])[0] == "1"
                 analyze_now = (qs.get("analyze") or ["0"])[0] == "1"
                 if force or analyze_now:
+                    if self._reject_cross_site_get():
+                        return
                     if not self._require_team_token():
                         return
                 aid_str = _normalize_optional_account_param((qs.get("account_id") or [""])[0])
@@ -1531,6 +1570,41 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _reject_untrusted_host(self) -> bool:
+        """本地没配 TEAM_TOKEN 时挡住 DNS rebinding。返回 True 表示已经拒绝并回复。
+
+        攻击者把自己的域名改指向 127.0.0.1 以后，页面和本机 server.py 同源（Origin 等于 Host），
+        跨站检查拦不住；但 Host 一定是那个域名。所以这时只接受 localhost 和 IP 字面量。
+        配了 TEAM_TOKEN（线上）靠口令挡，不看 Host。没有 Host 头的请求不是浏览器发的，放行。
+        """
+        if not is_team_token_fail_open():
+            return False
+        headers = getattr(self, "headers", None) or {}
+        host = str(headers.get("Host") or "").strip()
+        if not host or is_local_or_ip_host(host):
+            return False
+        self._send_json(
+            {"ok": False, "error_code": "HOST_NOT_ALLOWED", "error": _CLIENT_ERROR_WHITELIST["HOST_NOT_ALLOWED"]},
+            status=403,
+        )
+        return True
+
+    def _reject_cross_site_get(self) -> bool:
+        """挡住别的网站让浏览器发来的、会重建并写报告的 GET。返回 True 表示已经拒绝并回复。
+
+        <img src> 这类跨站 GET 不带 Origin，只能看浏览器加的 Sec-Fetch-Site：
+        cross-site 和 same-site（同站但不同源）都拒绝。没有这个头的是 curl 和脚本，放行。
+        """
+        headers = getattr(self, "headers", None) or {}
+        fetch_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site in ("cross-site", "same-site"):
+            self._send_json(
+                {"ok": False, "error_code": "CROSS_SITE_REQUEST", "error": _CLIENT_ERROR_WHITELIST["CROSS_SITE_REQUEST"]},
+                status=403,
+            )
+            return True
+        return False
+
     def _reject_cross_site_post(self) -> bool:
         """挡住别的网站替浏览器发来的 POST（CSRF）。返回 True 表示已经拒绝并回复。
 
@@ -1555,6 +1629,8 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
         path, qs = self._resolve_path_and_qs()
 
         try:
+            if self._reject_untrusted_host():
+                return
             if self._reject_cross_site_post():
                 return
             if not self._require_team_token():
@@ -1670,10 +1746,18 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
                 if raw_target is None or str(raw_target).strip() == "":
                     self._send_json({"ok": False, "error": "请输入目标数值"}, status=400)
                     return
+                # true/false 会被 float() 当成 1.0/0.0
+                if isinstance(raw_target, bool):
+                    self._send_json({"ok": False, "error": "目标数值格式不正确"}, status=400)
+                    return
                 try:
                     target_val = round(float(raw_target), 2)
                 except (TypeError, ValueError):
                     self._send_json({"ok": False, "error": "目标数值格式不正确"}, status=400)
+                    return
+                except OverflowError:
+                    # JSON 里几百位的整数转 float 会溢出
+                    self._send_json({"ok": False, "error": "目标数值超出范围"}, status=400)
                     return
                 # NaN / inf 写进去以后 /api/init 会输出 NaN，所有人的首页都解析失败
                 if not math.isfinite(target_val) or abs(target_val) > 100000:
