@@ -45,6 +45,21 @@ SKIP_ITEMS = {
     "ward_dispenser", "smoke_of_deceit", "dust", "tpscroll", "blood_grenade", "aegis", "cheese",
     "refresher_shard", "tome_of_knowledge", "famango", "great_famango", "greater_famango",
 }
+# Abilities leveled together with another row: leveling one levels the other, and
+# ability_upgrades_arr records whichever of the two the player clicked. Valve lists some of them as
+# ordinary 4-level abilities, so they are looked up here before Valve's list. A one-way entry names the
+# row. A two-way pair shares one slot; it merges into whichever of the two Valve's hero data lists
+# first (the slot ability).
+LINKED_ABILITIES = {
+    "tiny_toss_tree": "tiny_tree_grab",
+    "life_stealer_consume": "life_stealer_infest",
+    "troll_warlord_whirling_axes_melee": "troll_warlord_whirling_axes_ranged",
+    "troll_warlord_whirling_axes_ranged": "troll_warlord_whirling_axes_melee",
+    "morphling_morph_str": "morphling_morph_agi",
+    "morphling_morph_agi": "morphling_morph_str",
+    # Replicate's slot while an illusion is out; shares the word "morph" with Attribute Shift.
+    "morphling_morph_replicate": "morphling_replicate",
+}
 BOOTS = {
     "boots", "power_treads", "phase_boots", "arcane_boots", "tranquil_boots", "travel_boots",
     "travel_boots_2", "guardian_greaves", "boots_of_bearing", "berserkers_sabatons",
@@ -91,18 +106,57 @@ def wr(w, n):
     return round(100.0 * w / n, 1) if n else None
 
 
-def _stem(key):
-    key = re.sub(r"_?\d+$", "", key)
-    return key[:-1] if key.endswith("s") else key
+def _words(key):
+    """Underscore-separated words of an ability name, without level digits or a plural s ("spirits")."""
+    out = []
+    for w in key.split("_"):
+        w = re.sub(r"\d+$", "", w)
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        if w:
+            out.append(w)
+    return tuple(out)
+
+
+def _contains(words, part):
+    n = len(part)
+    return n > 0 and any(words[i:i + n] == part for i in range(len(words) - n + 1))
+
+
+def linked_rows(valve_basic):
+    """{ability: row} from LINKED_ABILITIES for one hero, given Valve's basic abilities in slot order."""
+    slot = {name: i for i, name in enumerate(valve_basic)}
+    out = {}
+    for name, other in LINKED_ABILITIES.items():
+        if LINKED_ABILITIES.get(other) == name:  # a pair sharing one slot
+            listed = [x for x in (name, other) if x in slot]
+            if listed:
+                out[name] = min(listed, key=slot.get)
+        elif other in slot:
+            out[name] = other
+    return out
+
+
+def skill_meta(short, valve_basic):
+    """Row lookup for one hero: Valve's basic abilities (slot order) minus the ones merged into another row."""
+    link = linked_rows(valve_basic)
+    return {"_basic": {n for n in valve_basic if link.get(n, n) == n}, "_prefix": short + "_",
+            "_parent": {}, "_link": link}
 
 
 def parent_ability(meta, name):
     """Map an upgraded ability to the row it belongs to.
 
-    Leveling Shadow Fiend's raze is recorded under whichever of shadowraze1/2/3 was used, Io's
-    Tether as tether_break, Phoenix's Fire Spirits as launch_fire_spirit. Those sub-abilities
-    belong to the basic ability with the same stem. Returns None when no single row matches.
+    LINKED_ABILITIES first (Tiny's toss_tree is Tree Grab, Troll's two Whirling Axes are one slot ...),
+    then Valve's own rows. Other sub-abilities belong to the one row whose name they contain as whole
+    words: Shadow Fiend's raze is recorded under whichever of shadowraze1/2/3 was used, Io's Tether as
+    tether_break, Phoenix's Fire Spirits as launch_fire_spirit, Ancient Apparition's Ice Blast as
+    ice_blast_release. Returns None when no single row matches, and when the remaining words belong to
+    another row (toss_tree contains Toss, but "tree" is Tree Grab's), rather than guessing.
     """
+    link = (meta.get("_link") or {}).get(name)
+    if link:
+        return link
     if name in meta["_basic"]:
         return name
     cache = meta["_parent"]
@@ -110,12 +164,13 @@ def parent_ability(meta, name):
         prefix = meta["_prefix"]
         found = None
         if name.startswith(prefix):
-            rest = _stem(name[len(prefix):])
-            cands = [b for b in meta["_basic"]
-                     if b.startswith(prefix) and _stem(b[len(prefix):])
-                     and (_stem(b[len(prefix):]) == rest or _stem(b[len(prefix):]) in rest)]
+            words = _words(name[len(prefix):])
+            rows = {b: _words(b[len(prefix):]) for b in meta["_basic"] if b.startswith(prefix)}
+            cands = [b for b, w in rows.items() if _contains(words, w)]
             if len(cands) == 1:
-                found = cands[0]
+                rest = set(words) - set(rows[cands[0]])
+                if not any(rest & set(w) for b, w in rows.items() if b != cands[0]):
+                    found = cands[0]
         cache[name] = found
     return cache[name]
 
@@ -305,10 +360,11 @@ def build(cache_dir, const_dir):
         for a in (hd.get("abilities") or []) + valve_talents:
             if a.get("id") and a.get("name"):
                 id_to_name[str(a["id"])] = a["name"]
-        abil_by_name = {a["name"]: a for a in hd.get("abilities") or []}
         basic = [a for a in (hd.get("abilities") or [])
                  if not a.get("ability_is_innate") and not a.get("ability_is_granted_by_scepter")
                  and not a.get("ability_is_granted_by_shard") and (a.get("max_level") or 0) > 1]
+        skills = skill_meta(short, [a["name"] for a in basic])
+        basic = [a for a in basic if a["name"] in skills["_basic"]]
         talents_zh = {}
         unresolved_cnt = 0
         for t in hd.get("talents") or []:
@@ -344,9 +400,7 @@ def build(cache_dir, const_dir):
             "_talent_tier": talent_tier,
             "_talents_zh": talents_zh,
             "_abil_max": {a["name"]: a.get("max_level") or 4 for a in basic},
-            "_basic": {a["name"] for a in basic},
-            "_prefix": short + "_",
-            "_parent": {},
+            **skills,
             "unresolved_talents": unresolved_cnt,
         }
 

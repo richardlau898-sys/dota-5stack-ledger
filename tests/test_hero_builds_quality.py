@@ -100,6 +100,34 @@ def _synthetic_cache(tmp, players, const=CONST, patch=61):
     return str(out.parent)
 
 
+TROLL = 95
+TROLL_ROWS = ["troll_warlord_whirling_axes_ranged", "troll_warlord_whirling_axes_melee", "troll_warlord_fervor",
+              "troll_warlord_berserkers_rage", "troll_warlord_battle_trance"]
+
+
+def _const_with_troll_and_consume(tmp, troll_rows=TROLL_ROWS):
+    """Fixture constants plus Troll Warlord (not in the 12 sample matches) in Valve's slot order, and an
+    id for Lifestealer's Consume (OpenDota and the trimmed Valve data in the fixture do not have it)."""
+    const = pathlib.Path(tmp) / "const"
+    shutil.copytree(CONST, const)
+    herolist = json.loads((const / "df_herolist.json").read_text(encoding="utf-8"))
+    herolist["result"]["data"]["heroes"].append({"id": TROLL, "name": "npc_dota_hero_troll_warlord", "name_loc": "巨魔战将",
+                                                 "name_english_loc": "Troll Warlord", "primary_attr": 1, "complexity": 1})
+    (const / "df_herolist.json").write_text(json.dumps(herolist, ensure_ascii=False), encoding="utf-8")
+    ids = {"troll_warlord_whirling_axes_ranged": 5509, "troll_warlord_whirling_axes_melee": 5510,
+           "troll_warlord_fervor": 5511, "troll_warlord_berserkers_rage": 5508, "troll_warlord_battle_trance": 5512}
+    hero = {"id": TROLL, "name": "npc_dota_hero_troll_warlord", "name_loc": "巨魔战将",
+            "abilities": [{"id": ids[n], "name": n, "name_loc": n, "max_level": 3 if n.endswith("trance") else 4,
+                           "ability_is_innate": False, "ability_is_granted_by_scepter": False,
+                           "ability_is_granted_by_shard": False} for n in troll_rows],
+            "talents": []}
+    (const / "herodata" / f"{TROLL}.json").write_text(json.dumps({"result": {"data": {"heroes": [hero]}}}), encoding="utf-8")
+    ability_ids = json.loads((const / "ability_ids.json").read_text(encoding="utf-8"))
+    ability_ids["5253"] = "life_stealer_consume"
+    (const / "ability_ids.json").write_text(json.dumps(ability_ids), encoding="utf-8")
+    return str(const)
+
+
 class TestHeroBuildsQualityOnRepeatedFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -217,8 +245,42 @@ class TestSkillHelpers(unittest.TestCase):
         self.assertEqual(hb_build.parent_ability(sf, "nevermore_shadowraze3"), "nevermore_shadowraze1")
         self.assertEqual(hb_build.parent_ability(io, "wisp_tether_break"), "wisp_tether")
         self.assertEqual(hb_build.parent_ability(phx, "phoenix_launch_fire_spirit"), "phoenix_fire_spirits")
+        # 和别的技能共用一个词（ice）也不影响：剩下的词（release）不属于别的技能。
+        aa = self._meta("ancient_apparition", ["ancient_apparition_cold_feet", "ancient_apparition_ice_vortex",
+                                               "ancient_apparition_chilling_touch", "ancient_apparition_ice_blast"])
+        self.assertEqual(hb_build.parent_ability(aa, "ancient_apparition_ice_blast_release"), "ancient_apparition_ice_blast")
         self.assertIsNone(hb_build.parent_ability(sf, "nevermore_frenzy"))
         self.assertIsNone(hb_build.parent_ability(sf, ""))
+
+    def test_linked_abilities_merge_into_their_row(self):
+        # 小小抓树时加点记成 tiny_toss_tree；Valve 把它列成一个 4 级技能，不能单独成一行。
+        tiny_rows = ["tiny_avalanche", "tiny_toss", "tiny_tree_grab", "tiny_grow", "tiny_toss_tree"]
+        tiny = hb_build.skill_meta("tiny", tiny_rows)
+        self.assertEqual(hb_build.parent_ability(tiny, "tiny_toss_tree"), "tiny_tree_grab")
+        self.assertNotIn("tiny_toss_tree", tiny["_basic"])
+        # Valve 没列出时也一样（原来会因为 "tos" 是 "toss_tree" 的子串被并到投掷）。
+        tiny = hb_build.skill_meta("tiny", tiny_rows[:-1])
+        self.assertEqual(hb_build.parent_ability(tiny, "tiny_toss_tree"), "tiny_tree_grab")
+        ls = hb_build.skill_meta("life_stealer", ["life_stealer_rage", "life_stealer_open_wounds", "life_stealer_feast", "life_stealer_infest"])
+        self.assertEqual(hb_build.parent_ability(ls, "life_stealer_consume"), "life_stealer_infest")
+        # 远程/近战旋风飞斧、敏捷/力量变体共用一个技能位：并到 Valve 先列出的那一个。
+        for rows in (TROLL_ROWS, [TROLL_ROWS[1], TROLL_ROWS[0]] + TROLL_ROWS[2:]):
+            troll = hb_build.skill_meta("troll_warlord", rows)
+            self.assertEqual({hb_build.parent_ability(troll, n) for n in TROLL_ROWS[:2]}, {rows[0]}, rows[:2])
+            self.assertEqual(troll["_basic"], set(rows) - {rows[1]})
+        morph = hb_build.skill_meta("morphling", ["morphling_waveform", "morphling_adaptive_strike_agi", "morphling_morph_agi",
+                                                  "morphling_morph_str", "morphling_replicate"])
+        self.assertEqual(hb_build.parent_ability(morph, "morphling_morph_str"), "morphling_morph_agi")
+        self.assertEqual(hb_build.parent_ability(morph, "morphling_morph_agi"), "morphling_morph_agi")
+
+    def test_stem_matches_whole_words_not_substrings(self):
+        # 没有写进 LINKED_ABILITIES 的同形技能：toss_tree 同时沾到投掷和抓树两行，说不清就不并。
+        foo = hb_build.skill_meta("foo", ["foo_toss", "foo_tree_grab", "foo_avalanche", "foo_grow"])
+        self.assertIsNone(hb_build.parent_ability(foo, "foo_toss_tree"))
+        # rage 只是 outrage 的子串，不是同一个词。
+        bar = hb_build.skill_meta("bar", ["bar_rage", "bar_feast", "bar_infest"])
+        self.assertIsNone(hb_build.parent_ability(bar, "bar_outrage_burst"))
+        self.assertEqual(hb_build.parent_ability(bar, "bar_rage_end"), "bar_rage")
 
 
 
@@ -281,6 +343,60 @@ class TestMainstreamPath(unittest.TestCase):
         seqs = collections.Counter({("a", "x"): 39, ("b", "y"): 30})
         self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter(), 2000), [])  # 需要 40 人
         self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter(), 1000), ["a", "x"])  # 需要 20 人
+
+
+class TestLinkedAbilitiesInBuild(unittest.TestCase):
+    """小小、巨魔、水人、小狗的联动技能在 build() 里并成一行，加点列和金框都按并好的名字算。"""
+
+    @classmethod
+    def setUpClass(cls):
+        G, A, TO, GR, TT = "tiny_tree_grab", "tiny_avalanche", "tiny_toss", "tiny_grow", "tiny_toss_tree"
+        x1 = [G, A, G, A, G, GR, G, A, A, TO, TO, TO]  # 加抓树时手里没树
+        x2 = [G, A, G, A, G, GR, G, A, TO, A, TO, TO]
+        cls.tiny_y = [A, G, A, TT, A, GR, TT, A, TT, TO, TO, TO]  # 手里有树时加抓树，记成 toss_tree
+        RA, MA, FV, BR, BT = TROLL_ROWS
+        troll = [[RA, BR, MA, FV, RA, BT, MA, FV, FV, FV]] * 50 + [[MA, FV, RA, BR, MA, BT, RA, FV, FV, FV]] * 50
+        W, AS, AGI, STR, REP = ("morphling_waveform", "morphling_adaptive_strike_agi", "morphling_morph_agi",
+                                "morphling_morph_str", "morphling_replicate")
+        morph = [[W, AGI, W, STR, W, REP, W, AS, AS, AS]] * 50 + [[W, STR, W, AGI, W, REP, W, AS, AS, AS]] * 50
+        RG, OW, FE, INF = "life_stealer_rage", "life_stealer_open_wounds", "life_stealer_feast", "life_stealer_infest"
+        ls = [[RG, FE, RG, OW, RG, INF, RG, FE, FE, FE, OW, OW, "life_stealer_consume"]] * 100
+        players = ([(19, s, 12) for s in [x1] * 20 + [x2] * 20 + [cls.tiny_y] * 60] + [(TROLL, s, 10) for s in troll]
+                   + [(10, s, 10) for s in morph] + [(54, s, 13) for s in ls])
+        with tempfile.TemporaryDirectory() as tmp:
+            const = _const_with_troll_and_consume(tmp)
+            cls.index, cls.heroes = hb_build.build(_synthetic_cache(tmp, players, const=const), const)
+
+    def rows(self, hid):
+        return [a["key"] for a in self.heroes[hid]["abilities"]]
+
+    def column_keys(self, hid):
+        return {t["k"] for p in self.heroes[hid]["scopes"]["all"]["points"] for t in p["top"]}
+
+    def test_tiny_toss_tree_is_tree_grab(self):
+        self.assertNotIn("tiny_toss_tree", self.rows(19))
+        self.assertNotIn("tiny_toss_tree", self.column_keys(19))
+        s = self.heroes[19]["scopes"]["all"]
+        point4 = {t["k"]: t["pct"] for t in s["points"][3]["top"]}
+        self.assertEqual(point4["tiny_tree_grab"], 60.0)  # 60 个手里有树的玩家
+        merged = ["tiny_tree_grab" if k == "tiny_toss_tree" else k for k in self.tiny_y]
+        self.assertEqual(s["path"], merged)
+        self.assertEqual(s["path"].count("tiny_tree_grab"), 4)
+
+    def test_troll_axes_are_one_row(self):
+        self.assertEqual(self.rows(TROLL), [r for r in TROLL_ROWS if r != "troll_warlord_whirling_axes_melee"])
+        first = {t["k"]: t["pct"] for t in self.heroes[TROLL]["scopes"]["all"]["points"][0]["top"]}
+        self.assertEqual(first, {"troll_warlord_whirling_axes_ranged": 100.0})
+
+    def test_morphling_attribute_shift_is_one_row(self):
+        self.assertNotIn("morphling_morph_str", self.rows(10))
+        second = {t["k"]: t["pct"] for t in self.heroes[10]["scopes"]["all"]["points"][1]["top"]}
+        self.assertEqual(second, {"morphling_morph_agi": 100.0})
+
+    def test_lifestealer_consume_is_infest(self):
+        last = {t["k"]: t["pct"] for t in self.heroes[54]["scopes"]["all"]["points"][12]["top"]}
+        self.assertEqual(last, {"life_stealer_infest": 100.0})
+        self.assertNotIn("life_stealer_consume", self.index["unknown_point_names"])
 
 
 class TestPatchNotesFamily(unittest.TestCase):
