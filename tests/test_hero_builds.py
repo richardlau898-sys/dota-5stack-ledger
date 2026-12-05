@@ -278,6 +278,10 @@ class TestHeroBuildsServer(unittest.TestCase):
 
     def setUp(self):
         hero_builds_store.reset_cache_for_tests()
+        # 本机环境里配了 HERO_BUILDS_TOKEN 时，下载会改走 GitHub API；这里的用例只测公开地址。
+        env = patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("HERO_BUILDS_")}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         hero_builds_store.reset_cache_for_tests()
