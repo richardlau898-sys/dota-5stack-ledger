@@ -47,6 +47,7 @@ const state = {
   scrubberSpeed: 1,
   scrubberTimer: null,
   perspective: "auto", // "auto" | "dire" | "radiant"
+  perspectiveMatchId: null, // 只对这一场比赛生效的视角
   toneMode: "coach", // "coach" | "roast" (D1: 默认教练模式，只陈述事实和建议；毒舌模式手动打开，海报功能归在毒舌模式下)
   nwFilter: "cores",   // "cores" | "own" | "all"
   mapMode: "wards_obs", // "wards_obs" | "wards_own" | "wards_all" | "heatmap" | "teamfights"
@@ -596,9 +597,18 @@ function formatMatchStartTime(val, { short = false } = {}) {
     }
   }
   if (val && typeof val === "object") {
-    return String(val.time_ago || val.date_str || "");
+    // 旧版本报告只有 start_time_str（没有时间戳）
+    return String(val.time_ago || val.date_str || val.start_time_str || "");
   }
   return "";
+}
+
+// 顶部标题里的比分。任一边缺失或不是数字就写「无数据」，不写 null / undefined，也不补 0。
+function formatScoreForTitle(report) {
+  const r = report?.radiant_score;
+  const d = report?.dire_score;
+  if (!Number.isFinite(r) || !Number.isFinite(d)) return "比分无数据";
+  return `天辉 ${r} – ${d} 夜魇`;
 }
 
 function showToast(msg, durationMs = 3200) {
@@ -634,8 +644,8 @@ function getPublicShareUrl(matchId = state.currentMatchId, { viewReport = false 
       ? window.location.origin
       : "https://dota-ai-analyst.vercel.app";
   if (!mid) return origin;
-  const side = state.currentReport ? getAuditedSide(state.currentReport) : state.perspective;
-  const sideParam = side === "dire" || side === "radiant" ? `&side=${encodeURIComponent(side)}` : "";
+  const side = explicitPerspectiveSide(mid);
+  const sideParam = side ? `&side=${encodeURIComponent(side)}` : "";
   const viewParam = viewReport ? "&view=report" : "";
   return `${origin}/?match=${encodeURIComponent(mid)}${sideParam}${viewParam}`;
 }
@@ -1221,8 +1231,8 @@ function syncMatchUrlInAddressBar(matchId, { replace = false } = {}) {
   if (!matchId || state.workspaceMode !== "postgame") return;
   try {
     if (window.history?.pushState) {
-      const side = state.currentReport ? getAuditedSide(state.currentReport) : state.perspective;
-      const sideQuery = side === "dire" || side === "radiant" ? `&side=${encodeURIComponent(side)}` : "";
+      const side = explicitPerspectiveSide(matchId);
+      const sideQuery = side ? `&side=${encodeURIComponent(side)}` : "";
       const targetSearch = `?match=${encodeURIComponent(matchId)}${sideQuery}`;
       const nextUrl = `/${targetSearch}`;
       const curMatchId = getUrlRequestedMatchAndSide().matchId;
@@ -1251,6 +1261,22 @@ function syncMatchUrlInAddressBar(matchId, { replace = false } = {}) {
 /**
  * Determine which side ("dire" or "radiant") we are auditing as "本方 (own)".
  */
+// 视角只对当前这一场生效：网址里的 side=、手动选的阵营，换到别的比赛就回到「按我的车队」。
+// 原来网址里一直写着 side=，刷新一次以后每一场都被锁在同一边，赢了的比赛显示成落败。
+function setPerspective(side, matchId = null) {
+  const v = side === "radiant" || side === "dire" ? side : "auto";
+  state.perspective = v;
+  state.perspectiveMatchId = v === "auto" ? null : Number(matchId) || -1;
+  const sel = document.getElementById("perspective-select");
+  if (sel) sel.value = v;
+}
+
+// 手动选的阵营只属于选它的那一场：给别的比赛写链接、写地址栏时不能带上
+function explicitPerspectiveSide(matchId) {
+  if (state.perspective !== "radiant" && state.perspective !== "dire") return "";
+  return state.perspectiveMatchId === Number(matchId) ? state.perspective : "";
+}
+
 function getAuditedSide(report) {
   if (!report) return "dire";
   if (state.perspective === "dire" || state.perspective === "radiant") {
@@ -1426,11 +1452,7 @@ function getUrlRequestedMatchAndSide() {
 async function initApp() {
   bindEvents();
   const { matchId: urlMatchId, side: urlSide, viewReport: urlViewReport } = getUrlRequestedMatchAndSide();
-  if (urlSide) {
-    state.perspective = urlSide;
-    const perspSelect = document.getElementById("perspective-select");
-    if (perspSelect) perspSelect.value = urlSide;
-  }
+  if (urlSide) setPerspective(urlSide, urlMatchId);
 
   const isInitialPregame =
     window.location.pathname.includes("/pregame") ||
@@ -1545,11 +1567,7 @@ function bindEvents() {
     });
 
     const { matchId: popMatchId, side: popSide } = getUrlRequestedMatchAndSide();
-    if (popSide) {
-      state.perspective = popSide;
-      const perspSelect = document.getElementById("perspective-select");
-      if (perspSelect) perspSelect.value = popSide;
-    }
+    setPerspective(popSide, popMatchId);
 
     if (
       window.location.pathname.includes("/pregame") ||
@@ -1861,7 +1879,7 @@ function bindEvents() {
   const perspSelect = document.getElementById("perspective-select");
   if (perspSelect) {
     perspSelect.addEventListener("change", () => {
-      state.perspective = perspSelect.value;
+      setPerspective(perspSelect.value, state.currentMatchId);
       if (state.currentReport) {
         renderFullMatchReport(state.currentReport);
         syncMatchUrlInAddressBar(state.currentMatchId);
@@ -2103,9 +2121,7 @@ function bindEvents() {
   }
   if (fsPerspSelect) {
     fsPerspSelect.addEventListener("change", () => {
-      state.perspective = fsPerspSelect.value || "dire";
-      const mainPersp = document.getElementById("perspective-select");
-      if (mainPersp) mainPersp.value = state.perspective;
+      setPerspective(fsPerspSelect.value || "dire", state.currentMatchId);
       if (state.currentReport) {
         renderFullMatchReport(state.currentReport);
         syncMatchUrlInAddressBar(state.currentMatchId);
@@ -2126,15 +2142,16 @@ function bindEvents() {
   const confirmAnalyzeBtn = document.getElementById("btn-confirm-analyze-match");
   if (confirmAnalyzeBtn) {
     confirmAnalyzeBtn.addEventListener("click", async () => {
-      const targetMid = state.pendingMatchId || state.currentMatchId;
+      // 只复盘复盘门上那一场。原来退回到 currentMatchId，复盘失败后再点会去复盘门背后的上一场。
+      const targetMid = state.pendingMatchId;
       if (!targetMid) return;
       confirmAnalyzeBtn.disabled = true;
       confirmAnalyzeBtn.textContent = "🤖 AI 正在拉取录像并执行十一维显微镜分析 (约3~8秒)...";
       try {
         await loadMatchReport(targetMid, { analyzeNow: true });
       } finally {
+        // 按钮文字由 loadMatchReport 按结果设置（失败时是「重试」），这里不再覆盖
         confirmAnalyzeBtn.disabled = false;
-        confirmAnalyzeBtn.textContent = "⚡ 立即让 AI 深度分析本局并生成公开分享链接";
       }
     });
   }
@@ -3108,9 +3125,20 @@ function toggleOnDemandGate(showGate, matchId = null) {
   }
   const confirmBtn = document.getElementById("btn-confirm-analyze-match");
   if (confirmBtn) {
+    confirmBtn.hidden = false;
     confirmBtn.disabled = false;
     confirmBtn.textContent = "🔐 验证车队口令并执行本局复盘";
   }
+}
+
+// 把浏览器的英文网络错误换成中文
+function friendlyLoadError(err) {
+  const msg = String(err?.message || err || "");
+  if (/[\u4e00-\u9fff]/.test(msg)) return msg;
+  if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return "连不上服务器";
+  if (/timeout|timed out|AbortError/i.test(msg)) return "服务器响应超时";
+  if (/Unexpected token|JSON/i.test(msg)) return "服务器返回的内容读不出来";
+  return msg || "未知错误";
 }
 
 async function handleSmartQuery(raw) {
@@ -3169,14 +3197,18 @@ async function loadMatchReport(
       const confirmBtn = document.getElementById("btn-confirm-analyze-match");
       if (titleEl) {
         const heroShort = meta ? meta.hero_short_zh || meta.hero_name || "" : "";
+        // 还没拿到结果时不能说「尚未复盘」：读取失败或者慢的时候，已经复盘过的比赛也会显示成没复盘
         titleEl.textContent = analyzeNow
           ? `⏳ 正在拉取并深度拆解比赛 #${targetMid}${heroShort ? `（${heroShort}）` : ""} 录像数据...`
-          : `比赛 #${targetMid}${heroShort ? `（${heroShort}）` : ""} 尚未执行 AI 复盘`;
+          : `⏳ 正在读取比赛 #${targetMid}${heroShort ? `（${heroShort}）` : ""}...`;
       }
+      if (summaryEl && !analyzeNow) summaryEl.textContent = "";
+      if (confirmBtn && !analyzeNow) confirmBtn.hidden = true;
       if (summaryEl && analyzeNow) {
         summaryEl.textContent = "正在读取比赛底层日志、构建十二维战术显微镜与五人时间轴复盘，请稍候 1~3 秒...";
       }
       if (confirmBtn && analyzeNow) {
+        confirmBtn.hidden = false;
         confirmBtn.disabled = true;
         confirmBtn.textContent = `🤖 正在加载比赛 #${targetMid} 深度复盘...`;
       }
@@ -3252,6 +3284,10 @@ async function loadMatchReport(
     if (data.part === "summary" && data.report && !Array.isArray(data.report._loaded_parts)) {
       data.report._loaded_parts = ["summary"];
     }
+    // 新一场的报告真正到了才把视角换回「按我的车队」；切换失败时屏幕上那一场保留它的阵营
+    if (state.perspectiveMatchId != null && state.perspectiveMatchId !== Number(data.report.match_id)) {
+      setPerspective("auto");
+    }
     state.currentMatchId = data.report.match_id;
     state.currentReport = data.report;
     state.selectedTeamfightIndex = null;
@@ -3287,15 +3323,39 @@ async function loadMatchReport(
       }
     }
   } catch (err) {
+    const reason = friendlyLoadError(err);
     if (reqSeq === state.loadMatchSeq) {
       const confirmBtn = document.getElementById("btn-confirm-analyze-match");
-      if (confirmBtn) {
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = "🔐 验证车队口令并执行本局复盘";
+      const gateEl = document.getElementById("on-demand-analysis-gate");
+      const gateShown = Boolean(gateEl && !gateEl.hidden);
+      const titleEl = document.getElementById("gate-title");
+      const summaryEl = document.getElementById("gate-summary");
+      if (analyzeNow && gateShown) {
+        // 复盘请求失败：复盘门上还是这一场，保留目标编号，按钮改成重试
+        state.pendingMatchId = targetMid;
+        if (titleEl) titleEl.textContent = `比赛 #${targetMid} 复盘没有完成（${reason}）`;
+        if (summaryEl) summaryEl.textContent = "可以点下方按钮重试。";
+        if (confirmBtn) {
+          confirmBtn.hidden = false;
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "🔁 重试：验证车队口令并执行本局复盘";
+        }
+      } else {
+        // 只是读取失败：不能提供「执行复盘」，也不留下之后会被拿去复盘的编号
+        if (Number(state.pendingMatchId) === targetMid) state.pendingMatchId = null;
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "🔐 验证车队口令并执行本局复盘";
+        }
+        if (gateShown && !analyzeNow) {
+          if (titleEl) titleEl.textContent = `比赛 #${targetMid} 没读出来（${reason}）`;
+          if (summaryEl) summaryEl.textContent = "这不代表这一场没有复盘。请检查网络后，在左侧列表里重新点一下这一场。";
+          if (confirmBtn) confirmBtn.hidden = true;
+        }
       }
     }
     console.error(err);
-    showToast(`拉取比赛 #${matchId} 失败: ${err.message}`);
+    showToast(`读取比赛 #${matchId} 失败：${reason}`);
   }
 }
 
@@ -3682,6 +3742,8 @@ async function ensureReportPartLoaded(partName) {
   const reqMid = Number(rep.match_id);
   const key = `${reqMid}:${partName}`;
   if (_inFlightPartLoads.has(key)) return _inFlightPartLoads.get(key);
+  // 上次没读出来、这次重新点了标签页：重新请求期间换回「正在读取」
+  markReportPartSections(partName, "loading");
   const p = (async () => {
     try {
       const res = await fetch(
@@ -3690,7 +3752,9 @@ async function ensureReportPartLoaded(partName) {
         )}`
       );
       const data = await res.json();
-      if (!data.ok || !data.report || Number(state.currentMatchId) !== reqMid) return;
+      if (Number(state.currentMatchId) !== reqMid) return;
+      // 服务端返回 JSON 错误（500、429 等）和断网一样处理，不能一直显示「正在读取」
+      if (!data?.ok || !data.report) throw new Error(data?.error || `读取 part=${partName} 失败 (${res.status})`);
       const partRep = data.report;
       for (const [k, v] of Object.entries(partRep)) {
         if (k === "_loaded_parts") continue;
@@ -3707,6 +3771,10 @@ async function ensureReportPartLoaded(partName) {
       renderFullMatchReport(rep);
     } catch (err) {
       console.error(`[PartLoader] Failed loading part=${partName}:`, err);
+      if (Number(state.currentMatchId) === reqMid) {
+        markReportPartSections(partName, "error");
+        showToast("这部分数据没读出来，请检查网络后重新点一下这个标签页。", 5000);
+      }
     } finally {
       _inFlightPartLoads.delete(key);
     }
@@ -3762,6 +3830,29 @@ function validateReportContract(report) {
 /**
  * Master Render Function for the entire Match Forensics Dashboard
  */
+// 时间轴、显微镜两部分按需加载。还没加载到这一场时，这些区块里留着的是上一场的内容（或者空的），
+// 先盖上「正在读取」，加载完再揭开，避免标题是这一场、下面是上一场。
+// 伤害矩阵只用每人的 hero_damage / damage_taken / tower_damage，摘要里就有，不在这里；
+// 集火矩阵（deep_forensics.focus_fire_matrix）只在显微镜那部分里。
+const REPORT_PART_CONTAINERS = {
+  timeline: ["minute-scrubber-box", "adv-chart-container", "nw-chart-container", "minimap-svg-container"],
+  microscope: [
+    "draft-combo-container", "tactical-microscope-body", "focus-fire-matrix-container",
+    "team-three-stage-roadmap", "phase-active-panel", "key-windows-grid", "players-forensics-container",
+  ],
+};
+function markReportPartSections(part, status) {
+  for (const id of REPORT_PART_CONTAINERS[part] || []) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (status === "ready") {
+      if (typeof el.removeAttribute === "function") el.removeAttribute("data-part-status");
+    } else if (typeof el.setAttribute === "function") {
+      el.setAttribute("data-part-status", status);
+    }
+  }
+}
+
 function renderFullMatchReport(report) {
   if (!report) return;
   validateReportContract(report);
@@ -3769,6 +3860,8 @@ function renderFullMatchReport(report) {
   const loaded = Array.isArray(report._loaded_parts) ? report._loaded_parts : null;
   const hasTimeline = !loaded || loaded.includes("timeline");
   const hasMicro = !loaded || loaded.includes("microscope");
+  markReportPartSections("timeline", hasTimeline ? "ready" : "loading");
+  markReportPartSections("microscope", hasMicro ? "ready" : "loading");
   if (state._lastRenderedMatchId !== report.match_id) {
     state._lastRenderedMatchId = report.match_id;
     state.verdictActiveCard = "focus";
@@ -3787,10 +3880,10 @@ function renderFullMatchReport(report) {
     safeRenderSection("NetWorthChart", () => renderNetWorthChart(report));
     safeRenderSection("Minimap", () => renderMinimap(report));
   }
+  safeRenderSection("DamageMatrix", () => renderDamageMatrix(report));
   if (hasMicro) {
     safeRenderSection("DraftAndCombo", () => renderDraftAndComboSection(report));
     safeRenderSection("TacticalMicroscope", () => renderTacticalMicroscopeSection(report));
-    safeRenderSection("DamageMatrix", () => renderDamageMatrix(report));
     safeRenderSection("FocusFireMatrix", () => renderFocusFireMatrix(report));
     safeRenderSection("PhaseSection", () => renderPhaseSection(report));
     safeRenderSection("KeyWindows", () => renderKeyWindowsSection(report));
@@ -3934,12 +4027,16 @@ function renderMatchOverview(report) {
     if (locTitle) {
       locTitle.textContent = `比赛 #${report.match_id} · ${focusP.hero_short_zh || sideZh} (${
         won ? "胜利" : "落败"
-      } ${report.radiant_score}:${report.dire_score})`;
+      } · ${formatScoreForTitle(report)})`;
     }
     if (locSub) {
-      locSub.textContent = `${formatMatchStartTime(report)} · ${report.duration_str || ""} · ${
-        isParsed ? "录像级13维深潜" : "基础统计"
-      }`;
+      locSub.textContent = [
+        formatMatchStartTime(report),
+        report.duration_str ? `时长 ${report.duration_str}` : "",
+        isParsed ? "录像级13维深潜" : "基础统计",
+      ]
+        .filter(Boolean)
+        .join(" · ");
     }
   }
 }
@@ -3986,7 +4083,13 @@ function applyPostgameSubTab(tabName, { scrollTop = true } = {}) {
       safeRenderSection("NetWorthChart", () => renderNetWorthChart(state.currentReport));
       safeRenderSection("Minimap", () => renderMinimap(state.currentReport));
     });
-  } else if ((tab === "phases" || tab === "microscope" || tab === "players") && state.currentReport) {
+  }
+  // 「全卷同屏」两部分都要：原来这里是 else if，全卷同屏只读时间轴，阵容和选手档案停在上一场。
+  // 时间轴标签页里的集火矩阵用的是显微镜那部分的 deep_forensics.focus_fire_matrix，也要读。
+  if (
+    (tab === "timeline" || tab === "phases" || tab === "microscope" || tab === "players" || tab === "all") &&
+    state.currentReport
+  ) {
     ensureReportPartLoaded("microscope");
   }
 
@@ -12761,6 +12864,10 @@ function renderDamageMatrix(report) {
   if (!container) return;
 
   const { all } = getOwnAndOppPlayers(report);
+  if (!all.length) {
+    container.innerHTML = `<div class="empty-state compact">无数据</div>`;
+    return;
+  }
   const allPlayers = [...all].sort((a, b) => (b.hero_damage || 0) - (a.hero_damage || 0));
 
   const maxHeroDmg = Math.max(1, ...allPlayers.map((p) => p.hero_damage || 0));
@@ -17597,14 +17704,17 @@ function switchWorkspaceMode(mode, { pushUrl = true, animate = true } = {}) {
       if (locTitle) {
         locTitle.textContent = `比赛 #${state.currentReport.match_id} · ${
           focusP.hero_short_zh || sideZh
-        } (${won ? "胜利" : "落败"} ${state.currentReport.radiant_score}:${
-          state.currentReport.dire_score
-        })`;
+        } (${won ? "胜利" : "落败"} · ${formatScoreForTitle(state.currentReport)})`;
       }
       if (locSub) {
-        locSub.textContent = `${formatMatchStartTime(state.currentReport)} · ${
-          state.currentReport.duration_str || ""
-        } · 左侧边栏可随时点开切换任意一场比赛`;
+        // 原来写成「20:51」紧挨着「37:14」的时长，看起来像两个时间
+        locSub.textContent = [
+          formatMatchStartTime(state.currentReport),
+          state.currentReport.duration_str ? `时长 ${state.currentReport.duration_str}` : "",
+          "左侧边栏可随时点开切换任意一场比赛",
+        ]
+          .filter(Boolean)
+          .join(" · ");
       }
     }
 

@@ -10088,3 +10088,15 @@ body {
 
 
 
+
+/* 按需加载的报告区块：还没读到这一场的数据时盖住旧内容 */
+[data-part-status] > * { display: none !important; }
+[data-part-status]::before {
+  display: block;
+  padding: 18px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+[data-part-status="loading"]::before { content: "正在读取这一场的数据…"; }
+[data-part-status="error"]::before { content: "这部分数据没读出来，请检查网络后重新点一下这个标签页。"; color: #e07a6a; }

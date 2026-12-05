@@ -8,7 +8,7 @@
   },
   "headers": [
     {
-      "source": "/(app\\.08bad831\\.js|styles\\.6227743b\\.css)",
+      "source": "/(app\\.8754e8bf\\.js|styles\\.a3193595\\.css)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -48,12 +48,12 @@
       "destination": "/api/index.py?__vercel_path=/api/$1"
     },
     {
-      "source": "/app.08bad831.js",
-      "destination": "/static/app.08bad831.js"
+      "source": "/app.8754e8bf.js",
+      "destination": "/static/app.8754e8bf.js"
     },
     {
-      "source": "/styles.6227743b.css",
-      "destination": "/static/styles.6227743b.css"
+      "source": "/styles.a3193595.css",
+      "destination": "/static/styles.a3193595.css"
     },
     {
       "source": "/app.js",
