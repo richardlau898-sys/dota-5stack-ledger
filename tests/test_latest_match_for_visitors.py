@@ -43,18 +43,53 @@ class TestLatestMatchForVisitors(unittest.TestCase):
                 items = server.fetch_recent_matches_formatted(86080912, limit=5, allow_network=False)
         self.assertEqual([m["match_id"] for m in items], [9085834639, 9080302651])
 
-    def test_offline_read_keeps_repo_snapshot_when_tmp_copy_is_older_or_broken(self):
+    def _offline_read(self, repo_text, tmp_text):
+        server._RECENT_MATCHES_CACHE.clear()
         with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as tmp:
             repo_dir, tmp_dir = Path(repo), Path(tmp)
-            (repo_dir / "recent_matches_86080912.json").write_text(
-                json.dumps([_raw(9080302651, 1794067647)]), encoding="utf-8")
-            (tmp_dir / "recent_matches_86080912.json").write_text("{not json", encoding="utf-8")
+            (repo_dir / "recent_matches_86080912.json").write_text(repo_text, encoding="utf-8")
+            (tmp_dir / "recent_matches_86080912.json").write_text(tmp_text, encoding="utf-8")
             with patch.object(server, "REPORTS_DIR", repo_dir), \
                  patch.object(server, "_get_tmp_reports_dir", return_value=tmp_dir), \
                  patch.object(server, "is_match_already_analyzed", return_value=False), \
                  patch.object(server, "api_get", side_effect=AssertionError("访客不应连 OpenDota")):
                 items = server.fetch_recent_matches_formatted(86080912, limit=5, allow_network=False)
-        self.assertEqual([m["match_id"] for m in items], [9080302651])
+        return [m["match_id"] for m in items]
+
+    def test_offline_read_keeps_repo_snapshot_when_tmp_copy_is_older_or_broken(self):
+        repo_text = json.dumps([_raw(9080302651, 1794067647)])
+        tmp_cases = {
+            "older": json.dumps([_raw(9079000000, 1793900000), _raw(9078000000, 1793800000)]),
+            "broken": "{not json",
+            "not a list": json.dumps({"match_id": 9085834639, "start_time": 1794475000}),
+            "empty list": "[]",
+            # 坏条目：不是字典，或者 start_time 转不成整数。只剩坏条目的文件等于不能用
+            "only malformed items": json.dumps([
+                "oops", 12, None, [9085834639],
+                dict(_raw(9085834639, 0), start_time="2026-11-12"),
+                dict(_raw(9085834640, 0), start_time="1794475000.0"),
+                dict(_raw(9085834641, 0), start_time=True),
+                dict(_raw(9085834642, 0), start_time={"t": 1794475000}),
+            ]),
+        }
+        for label, tmp_text in tmp_cases.items():
+            with self.subTest(tmp_copy=label):
+                self.assertEqual(self._offline_read(repo_text, tmp_text), [9080302651])
+
+    def test_offline_read_skips_malformed_items_in_the_newer_copy(self):
+        # /tmp 里那份更新，但混了坏条目：比较时跳过坏条目，列表里也不出现，不能让 /api/init 变成 500
+        tmp_text = json.dumps([
+            _raw(9085834639, 1794475000), "oops",
+            dict(_raw(9085834640, 0), start_time="2026-11-12"), _raw(9080302651, 1794067647),
+        ])
+        self.assertEqual(self._offline_read(json.dumps([_raw(9080302651, 1794067647)]), tmp_text),
+                         [9085834639, 9080302651])
+
+    def test_offline_read_uses_tmp_copy_when_repo_snapshot_is_unusable(self):
+        tmp_text = json.dumps([_raw(9080302651, 1794067647)])
+        for label, repo_text in {"broken": "{not json", "only malformed items": json.dumps(["oops", None])}.items():
+            with self.subTest(repo_snapshot=label):
+                self.assertEqual(self._offline_read(repo_text, tmp_text), [9080302651])
 
     def test_latest_match_is_the_newest_analyzed_one_in_the_ledger(self):
         # 线上 2026-12-05：最近列表里最新的已复盘比赛是 9080302651，账本里已经有 9083213997（没有开始时间）。

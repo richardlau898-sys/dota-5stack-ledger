@@ -163,18 +163,36 @@ def is_match_already_analyzed(match_id: Any) -> bool:
 _RECENT_MATCHES_CACHE: Dict[int, Dict[str, Any]] = {}
 
 
+def _recent_item_start_time(m: Any) -> Optional[int]:
+    """最近比赛缓存里一条记录的开始时间；不是字典、或 start_time 转不成整数时返回 None（坏条目）。"""
+    if not isinstance(m, dict):
+        return None
+    st = m.get("start_time")
+    if isinstance(st, bool):
+        return None
+    try:
+        return int(st or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _newest_cached_recent_list(paths: list) -> Optional[list]:
+    """几份缓存里取最近一场比赛更新的那份。坏条目不参与比较，也不返回（下面格式化时会出错）；
+    读不了、不是列表、或者全是坏条目的文件跳过，用另一份。一样新时用排在前面的那份。"""
     best, best_ts = None, -1
     for cf in paths:
         try:
             data = json.loads(cf.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if not isinstance(data, list) or not data:
+        if not isinstance(data, list):
             continue
-        ts = max(int((m or {}).get("start_time") or 0) for m in data)
+        items = [m for m in data if _recent_item_start_time(m) is not None]
+        if not items:
+            continue
+        ts = max(_recent_item_start_time(m) for m in items)
         if ts > best_ts:
-            best, best_ts = data, ts
+            best, best_ts = items, ts
     return best
 
 
