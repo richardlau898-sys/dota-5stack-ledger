@@ -50,14 +50,6 @@ class TestHeroBuildsQualityOnFixture(unittest.TestCase):
         for hid in (91, 110):  # 样本里艾欧、凤凰各 1 场，达不到出加点表的门槛
             self.assertTrue(self.heroes[hid]["abilities"], hid)
 
-    def test_role_tabs_need_enough_games(self):
-        for hid, h in self.heroes.items():
-            all_n = h["scopes"]["all"]["n"]
-            for scope, s in h["scopes"].items():
-                if scope != "all":
-                    self.assertGreaterEqual(s["n"], hb_build.MIN_ROLE_GAMES, (hid, scope))
-                    self.assertGreaterEqual(s["n"], all_n * hb_build.MIN_ROLE_SHARE, (hid, scope))
-
     def test_pure_components_are_not_core_items(self):
         # 样本里的 items.json 没有 components 字段，这里按 OpenDota 7.42 的配方补上。
         # 没有配方、只用来合成的基础散件（秘银锤、精气之球）不算核心装备；跳刀、幽魂权杖虽然也是散件，
@@ -230,6 +222,67 @@ def _by_level(schedule, n=60, **override):
     by_level = {lv: collections.Counter({cnt: n}) for lv, cnt in schedule.items()}
     by_level.update({int(k[1:]): v for k, v in override.items()})
     return by_level
+
+
+class TestRoleTabs(unittest.TestCase):
+    """核心/辅助标签页至少 50 场且占这个英雄 10% 以上才出现。原来的测试在 12 场样本上空跑（没有英雄到 50 场）。"""
+
+    def test_role_tabs_need_enough_games(self):
+        # 样本重复 17 份：天涯墨客(121) 辅助 3×17=51 场、核心 1×17=17 场（不到 50，不出核心页）；亚巴顿(102) 核心 4×17=68 场。
+        with tempfile.TemporaryDirectory() as tmp:
+            _, heroes = hb_build.build(_repeated_cache(tmp, 17), CONST)
+        self.assertEqual({k: s["n"] for k, s in heroes[121]["scopes"].items()}, {"all": 68, "support": 51})
+        self.assertEqual({k: s["n"] for k, s in heroes[102]["scopes"].items()}, {"all": 68, "core": 68})
+        for hid, h in heroes.items():
+            all_n = h["scopes"]["all"]["n"]
+            for scope, s in h["scopes"].items():
+                if scope != "all":
+                    self.assertGreaterEqual(s["n"], hb_build.MIN_ROLE_GAMES, (hid, scope))
+                    self.assertGreaterEqual(s["n"], all_n * hb_build.MIN_ROLE_SHARE, (hid, scope))
+
+    def test_role_tab_needs_ten_percent_of_the_games(self):
+        # 主宰 600 场核心、56 场辅助：辅助超过 50 场，但只占 8.5%，多半是输掉或挂机的局，不单独成页。
+        J, X = (8, [J_FURY], 1), (5, [], 1)
+        as_core = [J, J, J, X, X, J, J, J, X, X]  # 每队净值前三是核心
+        as_support = [X, X, X, J, J, X, X, X, J, J]
+        with tempfile.TemporaryDirectory() as tmp:
+            _, heroes = hb_build.build(_synthetic_cache(tmp, as_core * 100 + as_support * 14), CONST)
+        self.assertEqual({k: s["n"] for k, s in heroes[8]["scopes"].items()}, {"all": 656, "core": 600})
+
+
+class TestSubAbilitiesInBuild(unittest.TestCase):
+    """子技能在 build() 里并到主技能那一行，没人加的技能行不显示。"""
+
+    @classmethod
+    def setUpClass(cls):
+        T, S, O, R, BRK = "wisp_tether", "wisp_spirits", "wisp_overcharge", "wisp_relocate", "wisp_tether_break"
+        io = [[T, O, O, BRK, O, R, O, T, BRK]] * 30  # 羁绊升级时艾欧正连着人，记成 tether_break
+        D, FS, SR, SN, LFS = "phoenix_icarus_dive", "phoenix_fire_spirits", "phoenix_sun_ray", "phoenix_supernova", "phoenix_launch_fire_spirit"
+        phx = [[D, LFS, D, FS, D, SN, D, LFS, LFS]] * 30
+        with tempfile.TemporaryDirectory() as tmp:
+            const = pathlib.Path(tmp) / "const"
+            shutil.copytree(CONST, const)
+            ids = json.loads((const / "ability_ids.json").read_text(encoding="utf-8"))
+            ids["5627"] = LFS  # 样本常量里没有这个编号
+            (const / "ability_ids.json").write_text(json.dumps(ids), encoding="utf-8")
+            cls.index, cls.heroes = hb_build.build(
+                _synthetic_cache(tmp, [(91, s, 9) for s in io] + [(110, s, 9) for s in phx], const=str(const)), str(const))
+
+    def column(self, hid, i):
+        return {t["k"]: t["pct"] for t in self.heroes[hid]["scopes"]["all"]["points"][i - 1]["top"]}
+
+    def test_sub_ability_points_count_for_the_main_row(self):
+        self.assertEqual(self.column(91, 4), {"wisp_tether": 100.0})
+        self.assertEqual(self.column(110, 2), {"phoenix_fire_spirits": 100.0})
+        self.assertEqual(self.heroes[110]["scopes"]["all"]["path"][:4],
+                         ["phoenix_icarus_dive", "phoenix_fire_spirits", "phoenix_icarus_dive", "phoenix_fire_spirits"])
+        self.assertEqual(self.index["unknown_point_names"], [])
+
+    def test_rows_nobody_levels_are_hidden(self):
+        # Valve 把灵魂进/出列成 4 级技能，但没人加点；灵魂本身也没人加，同样不显示。
+        self.assertEqual([a["key"] for a in self.heroes[91]["abilities"]], ["wisp_tether", "wisp_overcharge", "wisp_relocate"])
+        self.assertEqual([a["key"] for a in self.heroes[110]["abilities"]],
+                         ["phoenix_icarus_dive", "phoenix_fire_spirits", "phoenix_supernova"])
 
 
 class TestPointSchedule(unittest.TestCase):
