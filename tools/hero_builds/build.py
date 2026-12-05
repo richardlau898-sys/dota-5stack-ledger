@@ -255,7 +255,7 @@ def point_schedule(by_level):
     (b) from level 10 on, only players who spent at least as many points as the schedule already has
         for the level below count; fewer means points left unspent (abandons, AFK players);
     (c) a level needs MIN_LEVEL_SAMPLES such players and then gets their most common count, otherwise
-        it is unknown;
+        it is unknown (also when two counts tie for most common);
     (d) the known counts are kept non-decreasing;
     (e) the i-th point gets the lowest level whose count reaches i, but only when the level just below
         is known as well (no unknown level between the previous known level and this one). Otherwise
@@ -268,9 +268,10 @@ def point_schedule(by_level):
         kept = collections.Counter({cnt: n for cnt, n in by_level[lv].items() if cnt >= floor})
         if sum(kept.values()) < MIN_LEVEL_SAMPLES:
             continue
-        # most players; a tie goes to the larger count (the smaller one is more likely a player behind)
-        mode = max(kept, key=lambda cnt: (kept[cnt], cnt))
-        upgrades[lv] = floor = max(floor, mode)
+        top = kept.most_common(2)
+        if len(top) > 1 and top[0][1] == top[1][1]:
+            continue  # no single most common count: unknown rather than a guess
+        upgrades[lv] = floor = max(floor, top[0][0])
     point_level = {}
     for i in range(1, MAX_POINTS + 1):
         lv = min((lv for lv, cnt in upgrades.items() if cnt >= i), default=None)
@@ -562,9 +563,14 @@ def build(cache_dir, const_dir):
         return out
 
     # Hero level at which the n-th ability upgrade happens, derived from this patch's data.
+    # Invoker's points do not follow the shared schedule (his table has no level labels), so his
+    # players are left out of it.
     by_level = collections.defaultdict(collections.Counter)
     for m in matches:
         for p in m["players"]:
+            meta = hero_meta.get(p.get("hero_id"))
+            if meta and meta["short"] in NO_LEVEL_LABELS:
+                continue
             lv, cnt = p.get("level"), len(p.get("ability_upgrades_arr") or [])
             if lv and cnt:
                 by_level[lv][cnt] += 1

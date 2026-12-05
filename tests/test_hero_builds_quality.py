@@ -314,6 +314,20 @@ class TestPointSchedule(unittest.TestCase):
         labels = self.labels({lv: c for lv, c in _by_level(SCHEDULE_742).items() if lv >= 14})
         self.assertEqual([labels[i] for i in range(1, 18)], list(range(1, 10)) + [None] * 6 + [15, 18])
 
+    def test_a_tied_mode_is_unknown(self):
+        # 13 级一半玩家 14 点、一半 16 点：没有众数，不猜。原来取大的 16，第 14–16 点被标成 13 级。
+        labels = self.labels(_by_level(SCHEDULE_742, L13=collections.Counter({14: 60, 16: 60})))
+        self.assertEqual([labels[i] for i in range(12, 18)], [11, 12, None, None, 15, 18])
+
+    def test_invoker_samples_are_not_used_for_the_shared_schedule(self):
+        # 卡尔 13 级常有 16 点（其他英雄 14 点）；他的样本不进全体英雄共用的加点表。
+        normal = [J_FURY, J_WARD, J_FURY, J_DANCE, J_FURY, J_OMNI, J_FURY, J_DANCE, J_DANCE, J_TALENT, J_DANCE,
+                  J_WARD, J_OMNI, J_WARD]
+        invoker = ["invoker_quas"] * 8 + ["invoker_exort"] * 8
+        with tempfile.TemporaryDirectory() as tmp:
+            index, _ = hb_build.build(_synthetic_cache(tmp, [(8, normal, 13)] * 50 + [(74, invoker, 13)] * 60), CONST)
+        self.assertEqual(index["upgrades_at_level"]["13"], 14)
+
     def test_levels_with_few_samples_are_ignored(self):
         # 17 级只有 49 名玩家：不够门槛，第 17 点（18 级）的前一级不知道，标「?」；50 名就够了。
         self.assertIsNone(self.labels(_by_level(SCHEDULE_742, L17=collections.Counter({16: 49})))[17])
