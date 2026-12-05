@@ -2910,8 +2910,10 @@ def build_squad_history_ledger(
             mid = rep.get("match_id")
             if not mid:
                 continue
-            if rep.get("user_team_side") not in ("radiant", "dire"):
-                # 没有本方视角（场上没有花名册成员）：不计入总账、胜负和时长/连打统计
+            if rep.get("has_team_perspective") is False or (
+                "user_team_side" in rep and rep.get("user_team_side") not in ("radiant", "dire")
+            ):
+                # 报告标明没有本方视角（场上没有花名册成员）：不计入总账、胜负和时长/连打统计
                 continue
             loaded_reports_for_growth.append(rep)
             f_side = rep.get("focus_side") or "dire"
