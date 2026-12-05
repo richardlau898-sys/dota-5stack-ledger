@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from ai_coach_engine import coaching_side, find_coaching_entry
 from dota_constants_zh import ACTIVE_SAVE_ITEMS_ZH, HEROES_ZH, get_held_active_save_items
 from hero_profiles_126 import (
     HERO_PROFILES_126,
@@ -2554,6 +2555,21 @@ def build_deep_replay_forensics(
                         if bk in bkey:
                             b_label = bzh
                             break
+                    if bkey.endswith("_fort") and obj.get("unit") == "dota_unknown":
+                        # 遗迹击毁者是 dota_unknown：这一方放弃比赛，遗迹不是被推掉的
+                        c_str = f"{fmt_mmss(ot)} {lost_side_zh}放弃比赛【遗迹被判定摧毁】"
+                        consequence_items.append(c_str)
+                        script_events.append({
+                            "time_sec": ot,
+                            "time_str": fmt_mmss(ot),
+                            "rel_str": rel_tag,
+                            "event_type": "consequence",
+                            "badge": "🏳️ 放弃比赛",
+                            "tone": "consequence",
+                            "headline": c_str,
+                            "detail": f"{lost_side_zh}在这波团战后放弃比赛，遗迹不是被推掉的",
+                        })
+                        continue
                     c_str = f"{fmt_mmss(ot)} {lost_side_zh}痛失【{b_label}】"
                     consequence_items.append(c_str)
                     script_events.append({
@@ -2597,12 +2613,20 @@ def build_deep_replay_forensics(
 
             enemy_throne_fell = any(f"{o_zh}痛失【遗迹主基地】" in c for c in consequence_items)
             own_throne_fell = any(f"{s_zh}痛失【遗迹主基地】" in c for c in consequence_items)
+            enemy_forfeit = any(f"{o_zh}放弃比赛【" in c for c in consequence_items)
+            own_forfeit = any(f"{s_zh}放弃比赛【" in c for c in consequence_items)
             enemy_rax_fell = any(f"{o_zh}痛失" in c and ("兵营" in c or "高地塔" in c) for c in consequence_items)
             own_rax_fell = any(f"{s_zh}痛失" in c and ("兵营" in c or "高地塔" in c) for c in consequence_items)
 
             if enemy_throne_fell:
                 badge = f"👑 终局拆家决胜团 · {own_kills}换{own_deaths} 强拆敌方遗迹获胜"
                 tone = "praise"
+            elif enemy_forfeit:
+                badge = f"🏳️ 终局决胜团 · {own_kills}换{own_deaths} 对方随后放弃比赛"
+                tone = "praise"
+            elif own_forfeit:
+                badge = f"🏳️ 终局团战失利 · {own_kills}换{own_deaths} 本方随后放弃比赛"
+                tone = "roast"
             elif own_throne_fell:
                 badge = f"💀 终局防线崩盘 · {own_kills}换{own_deaths} 基地遗迹告破"
                 tone = "roast"
@@ -2839,6 +2863,9 @@ def build_squad_history_ledger(
             has_main_dire = any(
                 r.get("side") == "dire" and r.get("account_id") == main_aid for r in m_rows
             )
+            if not (has_main_rad or has_main_dire or rad_roster_cnt or dire_roster_cnt):
+                # 场上没有花名册成员，没有本方视角，不计入总账
+                continue
             if has_main_rad and not has_main_dire:
                 f_side_c = "radiant"
             elif has_main_dire and not has_main_rad:
@@ -2890,6 +2917,7 @@ def build_squad_history_ledger(
                 "duration_min": dur_min_c,
                 "duration_str": dur_str_c,
                 "score": f"{rad_kills}:{dire_kills}",
+                "user_team_side": f_side_c,
                 "focus_side": f_side_c,
                 "radiant_win": won_c if f_side_c == "radiant" else (not won_c),
                 "is_parsed": True,
@@ -2905,6 +2933,11 @@ def build_squad_history_ledger(
             mid = rep.get("match_id")
             if not mid:
                 continue
+            if rep.get("has_team_perspective") is False or (
+                "user_team_side" in rep and rep.get("user_team_side") not in ("radiant", "dire")
+            ):
+                # 报告标明没有本方视角（场上没有花名册成员）：不计入总账、胜负和时长/连打统计
+                continue
             loaded_reports_for_growth.append(rep)
             f_side = rep.get("focus_side") or "dire"
             own_list = rep.get("radiant_pos_1_to_5") if f_side == "radiant" else rep.get("dire_pos_1_to_5")
@@ -2915,21 +2948,39 @@ def build_squad_history_ledger(
                 f_side == "dire" and not bool(rep.get("radiant_win"))
             )
             gc = rep.get("grok_coaching") if isinstance(rep.get("grok_coaching"), dict) else {}
+            # 判词属于对方阵营时不用
+            if coaching_side(gc) not in (None, f_side):
+                gc = {}
             gc_players = gc.get("players") if isinstance(gc.get("players"), list) else []
-            grok_by_pos = {int(gp.get("pos") or 0): gp for gp in gc_players if isinstance(gp, dict) and gp.get("pos")}
+
+            def _grok_entry(pl: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                return find_coaching_entry(gc_players, pl.get("player_slot"), pl.get("pos"), pl.get("hero_short_zh"))
 
             def _eff_score(pl: Dict[str, Any]) -> float:
-                gp = grok_by_pos.get(int(pl.get("pos") or 0))
+                gp = _grok_entry(pl)
                 if gp and gp.get("grok_score") is not None:
                     return float(gp["grok_score"])
                 raw_r = float(pl.get("rating_score_100") or pl.get("rating_score") or 60.0)
                 return raw_r * 10.0 if raw_r <= 10.5 else raw_r
 
-            def _eff_share(pl: Dict[str, Any]) -> float:
-                gp = grok_by_pos.get(int(pl.get("pos") or 0))
+            def _raw_share(pl: Dict[str, Any]) -> float:
+                gp = _grok_entry(pl)
                 if gp and gp.get("grok_share_pct") is not None:
                     return float(gp["grok_share_pct"])
                 return float((pl.get("contrib_share_pct") if won else pl.get("blame_share_pct")) or 20.0)
+
+            blame_candidates = [x for x in own_list if not x.get("abandoned")]
+            # 败局里有人放弃比赛：判词也给他分了锅，其余队友的分锅按 100% 重新分配
+            stay_norm = None
+            if not won and blame_candidates and len(blame_candidates) < len(own_list):
+                stay_total = sum(_raw_share(x) for x in blame_candidates)
+                if stay_total > 0:
+                    stay_norm = 100.0 / stay_total
+
+            def _eff_share(pl: Dict[str, Any]) -> float:
+                if stay_norm is not None and not pl.get("abandoned"):
+                    return _raw_share(pl) * stay_norm
+                return _raw_share(pl)
 
             if won:
                 sorted_contrib = sorted(
@@ -2941,8 +2992,9 @@ def build_squad_history_ledger(
                 runner_up_p = sorted_contrib[1] if len(sorted_contrib) > 1 else mvp_p
                 culprit_p = sorted_contrib[-1] if sorted_contrib else own_list[0]
             else:
+                # 放弃比赛的成员不参与分锅，不会被记为头号战犯
                 sorted_blame = sorted(
-                    own_list,
+                    blame_candidates or own_list,
                     key=lambda x: (_eff_share(x), -_eff_score(x)),
                     reverse=True,
                 )
@@ -2957,7 +3009,9 @@ def build_squad_history_ledger(
 
             is_parsed_rep = bool(rep.get("is_parsed"))
             mvp_rep_obj = rep.get("mvp") or {}
-            match_no_clear = bool((not is_parsed_rep) or won or mvp_rep_obj.get("no_clear_culprit"))
+            match_no_clear = bool(
+                (not is_parsed_rep) or won or mvp_rep_obj.get("no_clear_culprit") or not blame_candidates
+            )
             me_p = next(
                 (
                     x
@@ -3015,7 +3069,11 @@ def build_squad_history_ledger(
                 "party_size": eff_party_size,
                 "party_label": eff_party_label,
                 "my_grok_score": int(round(_eff_score(me_p))) if me_p else None,
-                "my_grok_share_pct": (round(_eff_share(me_p), 1) if (won or is_parsed_rep) else None) if me_p else None,
+                "my_grok_share_pct": (
+                    (round(_eff_share(me_p), 1) if (won or is_parsed_rep) else None)
+                    if me_p and (won or not me_p.get("abandoned"))
+                    else None
+                ),
                 "mvp_hero": mvp_p.get("hero_short_zh") or "",
                 "mvp_img": mvp_p.get("hero_img") or "",
                 "mvp_player": mvp_p.get("personaname") or "",
@@ -3076,6 +3134,7 @@ def build_squad_history_ledger(
                         "games": 0,
                         "wins": 0,
                         "total_blame_pct": 0.0,
+                        "blame_games": 0,
                         "total_contrib_pct": 0.0,
                         "total_rating": 0.0,
                         "mvp_count": 0,
@@ -3104,13 +3163,18 @@ def build_squad_history_ledger(
                 st["games"] += 1
                 p_sc100 = _eff_score(p)
                 p_sh = _eff_share(p)
-                gp_cur = grok_by_pos.get(pos_p) or {}
+                gp_cur = _grok_entry(p) or {}
+                # 败局里放弃比赛的成员不分锅：这局不计入场均分锅
+                blame_excluded = (not won) and bool(p.get("abandoned"))
                 if won:
                     st["wins"] += 1
                     st["total_contrib_pct"] += p_sh
                     st["total_blame_pct"] += float(p.get("blame_share_pct") or 12.0)
-                else:
+                    st["blame_games"] += 1
+                elif not blame_excluded:
                     st["total_blame_pct"] += p_sh
+                    st["blame_games"] += 1
+                if not won:
                     st["total_contrib_pct"] += float(p.get("contrib_share_pct") or 18.0)
                 st["total_rating"] += p_sc100
                 if int(p.get("player_slot", -1)) == int(mvp_p.get("player_slot", -2)):
@@ -3139,7 +3203,8 @@ def build_squad_history_ledger(
                 if won:
                     pm["wins"] += 1
                 pm["rating_sum"] += p_sc100
-                pm["share_sum"] += p_sh
+                if not blame_excluded:
+                    pm["share_sum"] += p_sh
                 pm["heroes"].append(p.get("hero_short_zh") or "")
 
                 # Support duty / greedy itemization audit vs Core choke audit (structured fields only)
@@ -3288,7 +3353,7 @@ def build_squad_history_ledger(
     squad_members_rank = []
     for st in member_stats.values():
         g = max(1, st["games"])
-        avg_blame = round(st["total_blame_pct"] / g, 1)
+        avg_blame = round(st["total_blame_pct"] / st["blame_games"], 1) if st.get("blame_games") else None
         avg_contrib = round(st["total_contrib_pct"] / g, 1)
         avg_rating = round(st["total_rating"] / g, 1)
         win_rate = round((st["wins"] / g) * 100, 1)
