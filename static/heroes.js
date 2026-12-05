@@ -3,7 +3,7 @@
   const ATTR = { 0: "力量", 1: "敏捷", 2: "智力", 3: "全才" };
   const MIN_WR_N = 20;
   const LOW_N = 30;
-  const STALE_HOURS = 36;
+  const STALE_HOURS = 60; // 数据每天更新一次，允许漏跑一天
   // 常用外号和英文缩写 → 英雄 short 名。只收录约定俗成、不会指错的叫法。
   const ALIASES = {
     "剑圣": "juggernaut", "屠夫": "pudge", "小牛": "earthshaker", "蓝猫": "storm_spirit", "火猫": "ember_spirit",

@@ -1,10 +1,11 @@
 name: Hero builds data
 
-# 英雄攻略页的数据：每 6 小时抓一批当前版本神话段以上的天梯比赛，汇总后发布到
+# 英雄攻略页的数据：每天抓一批当前版本神话段以上的天梯比赛，汇总后发布到
 # Release "hero-builds-data"，网站从那里读取。日志里只打印计数，不打印比赛数据。
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    # 每天一次（北京时间 11:17）。原来每 6 小时一次；仓库改私有后 Actions 每月只有 2,000 分钟免费额度。
+    - cron: "17 3 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -85,7 +86,7 @@ jobs:
           if ! gh release view hero-builds-data >/dev/null 2>&1; then
             gh release create hero-builds-data --prerelease --latest=false \
               --title "英雄攻略数据（自动生成）" \
-              --notes "由 .github/workflows/hero_builds.yml 每 6 小时自动更新，供网站的英雄攻略页读取。请不要手动修改或删除。"
+              --notes "由 .github/workflows/hero_builds.yml 每天自动更新，供网站的英雄攻略页读取。请不要手动修改或删除。"
           fi
           # 同一版本比赛数比已发布的少一半以上（缓存丢了），或新版本不到 2000 场时，保留已发布的那份。
           mkdir -p published
