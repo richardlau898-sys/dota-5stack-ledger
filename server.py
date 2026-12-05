@@ -1511,7 +1511,11 @@ class DotaAnalystHandler(BaseHTTPRequestHandler):
             content = file_path.read_bytes()
             etag = f'"{hashlib.sha256(content).hexdigest()[:16]}"'
             is_static_bundle = file_path.suffix.lower() in (".js", ".css") and is_hashed_asset
-            cache_ctrl = "public, max-age=31536000, immutable" if is_static_bundle else "no-cache"
+            # s-maxage 让 Vercel 的 CDN 也缓存（只写 max-age 时 CDN 不缓存函数的返回，每次都要跑一遍函数）。
+            # 文件名带内容指纹，内容变了名字就变；每次部署 Vercel 也会清掉 CDN 缓存。
+            cache_ctrl = (
+                "public, max-age=31536000, s-maxage=31536000, immutable" if is_static_bundle else "no-cache"
+            )
 
             inm = (self.headers.get("If-None-Match") or "").strip() if hasattr(self, "headers") and self.headers else ""
             if inm and inm == etag:
