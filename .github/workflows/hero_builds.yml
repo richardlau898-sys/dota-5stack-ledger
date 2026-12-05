@@ -26,6 +26,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 后面的脚本会解析外部数据，不把仓库写权限留在 .git/config 里；发布步骤单独用 GH_TOKEN。
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,9 +41,6 @@ jobs:
           path: .hero_cache
           key: hero-builds-cache-${{ github.run_id }}
           restore-keys: hero-builds-cache-
-
-      - name: Download reference data (OpenDota constants, Valve official Chinese data, patch notes)
-        run: python3 tools/hero_builds/fetch_constants.py --out .hero_const
 
       - name: Collect new matches
         run: >
@@ -55,6 +55,25 @@ jobs:
           path: .hero_cache
           key: hero-builds-cache-${{ github.run_id }}
 
+      # 参考数据放在比赛采集之后：Valve 或 OpenDota 临时出错时，本轮采到的比赛已经存进缓存。
+      # 上一轮的参考数据也缓存起来，下载失败的文件沿用旧的，英雄数据 20 小时内不重复下载。
+      - name: Restore reference data
+        uses: actions/cache/restore@v4
+        with:
+          path: .hero_const
+          key: hero-const-${{ github.run_id }}
+          restore-keys: hero-const-
+
+      - name: Download reference data (OpenDota constants, Valve official Chinese data, patch notes)
+        run: python3 tools/hero_builds/fetch_constants.py --out .hero_const
+
+      - name: Save reference data
+        if: always() && hashFiles('.hero_const/df_herolist.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .hero_const
+          key: hero-const-${{ github.run_id }}
+
       - name: Build bundle
         run: python3 tools/hero_builds/build.py --cache .hero_cache --const .hero_const --bundle out/hero_builds.json.gz
 
@@ -67,4 +86,11 @@ jobs:
               --title "英雄攻略数据（自动生成）" \
               --notes "由 .github/workflows/hero_builds.yml 每 6 小时自动更新，供网站的英雄攻略页读取。请不要手动修改或删除。"
           fi
-          gh release upload hero-builds-data out/hero_builds.json.gz --clobber
+          # 同一版本比赛数比已发布的少一半以上（缓存丢了），或新版本不到 2000 场时，保留已发布的那份。
+          mkdir -p published
+          gh release download hero-builds-data --pattern hero_builds.json.gz --dir published --clobber || true
+          if python3 tools/hero_builds/publish_guard.py --published published/hero_builds.json.gz --candidate out/hero_builds.json.gz; then
+            gh release upload hero-builds-data out/hero_builds.json.gz --clobber
+          else
+            echo "::warning::没有发布新的英雄攻略数据，原因见上一行。"
+          fi

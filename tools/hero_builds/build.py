@@ -26,6 +26,16 @@ CDN = "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react"
 MAX_POINTS = 25
 TALENT_TIER_LEVEL = {1: 10, 2: 15, 3: 20, 4: 25}
 MIN_SCOPE_GAMES = 12
+# A core/support tab is shown only when it is a real share of the hero's games. Below this, the
+# "support" games of a carry are mostly its lost or abandoned games, not a support build.
+MIN_ROLE_GAMES = 50
+MIN_ROLE_SHARE = 0.10
+# Hero levels with fewer finished games than this are ignored when deriving the point schedule.
+MIN_LEVEL_SAMPLES = 50
+# Basic shop items that only exist to be combined (Mithril Hammer, Point Booster ...) are not shown
+# as "core" items even when a game ended with one in the inventory. Blink Dagger is kept: it is
+# also a component (of the upgraded blinks) but is a finished item in its own right.
+KEEP_COMPONENTS = {"blink"}
 SKIP_ITEMS = {
     "tango", "flask", "clarity", "faerie_fire", "enchanted_mango", "ward_observer", "ward_sentry",
     "ward_dispenser", "smoke_of_deceit", "dust", "tpscroll", "blood_grenade", "aegis", "cheese",
@@ -77,6 +87,103 @@ def wr(w, n):
     return round(100.0 * w / n, 1) if n else None
 
 
+def _stem(key):
+    key = re.sub(r"_?\d+$", "", key)
+    return key[:-1] if key.endswith("s") else key
+
+
+def parent_ability(meta, name):
+    """Map an upgraded ability to the row it belongs to.
+
+    Leveling Shadow Fiend's raze is recorded under whichever of shadowraze1/2/3 was used, Io's
+    Tether as tether_break, Phoenix's Fire Spirits as launch_fire_spirit. Those sub-abilities
+    belong to the basic ability with the same stem. Returns None when no single row matches.
+    """
+    if name in meta["_basic"]:
+        return name
+    cache = meta["_parent"]
+    if name not in cache:
+        prefix = meta["_prefix"]
+        found = None
+        if name.startswith(prefix):
+            rest = _stem(name[len(prefix):])
+            cands = [b for b in meta["_basic"]
+                     if b.startswith(prefix) and _stem(b[len(prefix):])
+                     and (_stem(b[len(prefix):]) == rest or _stem(b[len(prefix):]) in rest)]
+            if len(cands) == 1:
+                found = cands[0]
+        cache[name] = found
+    return cache[name]
+
+
+def mainstream_path(points, abil_max):
+    """One playable skill path: at each point take the most common choice that is still legal.
+
+    Highlighting the most common choice of every column independently can ask for an ability more
+    times than it has levels (Pudge's Flesh Heap 7 times), because different players take it at
+    different points.
+    """
+    taken = collections.Counter()
+    path = []
+    for p in points:
+        choice = None
+        for t in p["top"]:
+            k = t["k"]
+            cap = 4 if k == "__talent__" else abil_max.get(k)
+            if cap is not None and taken[k] < cap:
+                choice = k
+                break
+        if choice:
+            taken[choice] += 1
+        path.append(choice)
+    return path
+
+
+def abilities_with_points(hero):
+    """Drop ability rows nobody ever levels (Io's Spirits In/Out, Ember's Activate Fire Remnant ...)."""
+    used = {t["k"] for s in hero["scopes"].values() for p in s["points"] for t in p["top"]}
+    if not used:  # too few games to know; keep every row rather than show an empty table
+        return hero["abilities"]
+    return [a for a in hero["abilities"] if a["key"] in used]
+
+
+def point_schedule(by_level):
+    """(upgrades_at_level, point_level) from {final hero level: Counter(points spent)}.
+
+    For each level with enough players, the most common number of points spent. Games that end at a
+    low level are mostly abandons with points left unspent, so their counts run low. Up to the first
+    level that shows an extra point (7.42: two points at level 10), every level gives one point; so
+    from the lowest level below that where the data shows one point per level, lower levels are
+    filled with one point per level, and low counts between there and the extra point are raised to
+    one per level. Then the schedule is kept non-decreasing. The n-th point gets a level only when
+    the level just below it is known too; otherwise it is None (shown as "?"), rather than a guess.
+    """
+    total_players = sum(sum(c.values()) for c in by_level.values())
+    min_samples = max(8, min(MIN_LEVEL_SAMPLES, total_players // 40))
+    known = {lv: c.most_common(1)[0][0] for lv, c in by_level.items() if sum(c.values()) >= min_samples}
+    extra = min((lv for lv, cnt in known.items() if cnt > lv), default=None)
+    before_extra = (lambda lv: extra is None or lv < extra)
+    anchor = min((lv for lv, cnt in known.items() if cnt == lv and before_extra(lv)), default=None)
+    upgrades = dict(known)
+    if anchor is not None:
+        for lv in range(1, anchor):
+            upgrades[lv] = lv
+        for lv, cnt in known.items():
+            if lv > anchor and before_extra(lv) and cnt < lv:
+                upgrades[lv] = lv
+    running = 0
+    for lv in sorted(upgrades):
+        running = max(running, upgrades[lv])
+        upgrades[lv] = running
+    point_level = {}
+    for i in range(1, MAX_POINTS + 1):
+        lv = min((lv for lv, cnt in upgrades.items() if cnt >= i), default=None)
+        if lv is not None and lv > 1 and upgrades.get(lv - 1) is None:
+            lv = None
+        point_level[i] = lv
+    return upgrades, point_level
+
+
 def build(cache_dir, const_dir):
     """Return (index, heroes) where heroes maps hero id -> full per-hero stats."""
     c = const_dir
@@ -89,12 +196,32 @@ def build(cache_dir, const_dir):
     herolist = load(os.path.join(c, "df_herolist.json"))["result"]["data"]["heroes"]
     itemlist = load(os.path.join(c, "df_itemlist.json"))["result"]["data"]["itemabilities"]
     df_item = {it["id"]: it for it in itemlist}
+    pn_dir = os.path.join(c, "df_patchnotes")
     pn_path = os.path.join(c, "df_patchnotes.json")
-    patchnotes = load(pn_path) if os.path.exists(pn_path) else {}
+    if os.path.isdir(pn_dir):
+        pn_docs = [load(f) for f in sorted(glob.glob(os.path.join(pn_dir, "*.json")))]
+    else:
+        pn_docs = [load(pn_path)] if os.path.exists(pn_path) else []
     patch_names = {p["id"]: p["name"] for p in load(os.path.join(c, "patch.json"))}
 
     def clean_note(t):
         return re.sub(r"<[^>]+>", "", t or "").strip()
+
+    used_as_component = {c for it in od_items.values() for c in (it.get("components") or [])}
+
+    def is_core_candidate(k):
+        if k in SKIP_ITEMS or k.startswith(("recipe_", "enhancement_")):
+            return False
+        od = od_items.get(k) or {}
+        if (od.get("cost") or 0) < 1200:
+            return False
+        if not od.get("components") and k in used_as_component and k not in KEEP_COMPONENTS:
+            return False
+        return True
+
+    # OpenDota's ability_ids lags behind patches (7.42: Centaur's talent 1956 is missing), Valve's
+    # hero data carries the ids of the current patch, so Valve wins where both exist.
+    id_to_name = dict(ability_ids)
 
     def item_info(iid):
         key = item_ids.get(str(iid))
@@ -116,9 +243,21 @@ def build(cache_dir, const_dir):
     patch = max((m["patch"] for m in matches), default=None)
     matches = [m for m in matches if m["patch"] == patch]
     patch_name = patch_names.get(patch)
-    # Only attach patch notes that belong to the patch the matches were played on.
-    notes_match = bool(patch_name) and str(patchnotes.get("patch_name") or patchnotes.get("patch_number")) == patch_name
-    pn_by_hero = {h.get("hero_id"): h for h in patchnotes.get("heroes") or []} if notes_match else {}
+    # Attach the notes of the patch the matches were played on, including its lettered follow-ups
+    # (OpenDota calls 7.42 and 7.42a both "7.42"; Valve publishes them separately).
+    def pn_version(doc):
+        return str(doc.get("patch_name") or doc.get("patch_number") or "")
+
+    def same_patch(ver):
+        return bool(patch_name) and (ver == patch_name or (ver.startswith(patch_name) and ver[len(patch_name):].isalpha()))
+
+    notes_docs = sorted((d for d in pn_docs if same_patch(pn_version(d))), key=pn_version)
+    notes_match = bool(notes_docs)
+    notes_versions = [pn_version(d) for d in notes_docs]
+    pn_by_hero = collections.defaultdict(list)
+    for d in notes_docs:
+        for h in d.get("heroes") or []:
+            pn_by_hero[h.get("hero_id")].append((pn_version(d), h))
     rank_tiers = collections.Counter((m.get("avg_rank_tier") or 0) // 10 for m in matches)
 
     # Per hero, per scope -> accumulators
@@ -145,7 +284,15 @@ def build(cache_dir, const_dir):
         npc = h["name"]
         short = npc.replace("npc_dota_hero_", "")
         ha = hero_abilities.get(npc) or {}
-        talent_tier = {t["name"]: t["level"] for t in ha.get("talents") or []}
+        valve_talents = hd.get("talents") or []
+        if len(valve_talents) == 8:
+            # Valve lists the talents in pairs from the level-10 tier to the level-25 tier.
+            talent_tier = {t["name"]: i // 2 + 1 for i, t in enumerate(valve_talents)}
+        else:
+            talent_tier = {t["name"]: t["level"] for t in ha.get("talents") or []}
+        for a in (hd.get("abilities") or []) + valve_talents:
+            if a.get("id") and a.get("name"):
+                id_to_name[str(a["id"])] = a["name"]
         abil_by_name = {a["name"]: a for a in hd.get("abilities") or []}
         basic = [a for a in (hd.get("abilities") or [])
                  if not a.get("ability_is_innate") and not a.get("ability_is_granted_by_scepter")
@@ -161,16 +308,17 @@ def build(cache_dir, const_dir):
                     txt = f"{txt}（{en}）"
             talents_zh[t.get("name")] = txt
         ab_name_by_id = {a.get("id"): a.get("name_loc") for a in hd.get("abilities") or []}
-        pn = pn_by_hero.get(h["id"]) or {}
         notes = []
-        for n in pn.get("hero_notes") or []:
-            notes.append({"sec": "英雄", "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
-        for ab in pn.get("abilities") or []:
-            label = ab_name_by_id.get(ab.get("ability_id")) or "技能"
-            for n in ab.get("ability_notes") or []:
-                notes.append({"sec": label, "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
-        for n in pn.get("talent_notes") or []:
-            notes.append({"sec": "天赋", "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
+        for ver, pn in pn_by_hero.get(h["id"], []):
+            tag = f"{ver} · " if len(notes_versions) > 1 else ""
+            for n in pn.get("hero_notes") or []:
+                notes.append({"sec": f"{tag}英雄", "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
+            for ab in pn.get("abilities") or []:
+                label = ab_name_by_id.get(ab.get("ability_id")) or "技能"
+                for n in ab.get("ability_notes") or []:
+                    notes.append({"sec": f"{tag}{label}", "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
+            for n in pn.get("talent_notes") or []:
+                notes.append({"sec": f"{tag}天赋", "t": clean_note(n.get("note")), "info": clean_note(n.get("info"))})
         hero_meta[h["id"]] = {
             "patch_notes": [x for x in notes if x["t"]],
             "id": h["id"], "npc": npc, "short": short,
@@ -185,8 +333,13 @@ def build(cache_dir, const_dir):
             "_talents_zh": talents_zh,
             "_abil_max": {a["name"]: a.get("max_level") or 4 for a in basic},
             "_basic": {a["name"] for a in basic},
+            "_prefix": short + "_",
+            "_parent": {},
             "unresolved_talents": unresolved_cnt,
         }
+
+    unknown_points = collections.Counter()
+    known_points = [0]
 
     for m in matches:
         players = m["players"]
@@ -206,21 +359,30 @@ def build(cache_dir, const_dir):
                 a["n"] += 1
                 a["w"] += won
                 # skills
-                seq = [ability_ids.get(str(x), "") for x in (p.get("ability_upgrades_arr") or [])]
+                seq = [id_to_name.get(str(x), "") for x in (p.get("ability_upgrades_arr") or [])]
                 basic_seq = []
                 levels = collections.Counter()
                 maxed = []
-                for i, name in enumerate(seq[:MAX_POINTS]):
-                    if name.startswith("special_bonus"):
-                        tier = meta["_talent_tier"].get(name)
-                        if tier:
-                            a["talents"][tier][name] += 1
+                talent_tiers_taken = set()
+                for i, raw_name in enumerate(seq[:MAX_POINTS]):
+                    if raw_name.startswith("special_bonus"):
+                        tier = meta["_talent_tier"].get(raw_name)
+                        # Past level 25 players also learn the other talent of each tier; only the
+                        # first one learned in a tier is the player's choice.
+                        if tier and tier not in talent_tiers_taken:
+                            talent_tiers_taken.add(tier)
+                            a["talents"][tier][raw_name] += 1
                             if won:
-                                a["talent_wins"][tier][name] += 1
+                                a["talent_wins"][tier][raw_name] += 1
                         a["points"][i]["__talent__"] += 1
                         if won:
                             a["point_wins"][i]["__talent__"] += 1
                         continue
+                    name = parent_ability(meta, raw_name)
+                    if not name:
+                        unknown_points[raw_name or "?"] += 1
+                        continue
+                    known_points[0] += 1
                     a["points"][i][name] += 1
                     if won:
                         a["point_wins"][i][name] += 1
@@ -262,8 +424,7 @@ def build(cache_dir, const_dir):
                         a["boots"][k] += 1
                         if won:
                             a["boot_wins"][k] += 1
-                    elif k not in SKIP_ITEMS and (od_items.get(k) or {}).get("cost", 0) >= 1200 \
-                            and not k.startswith(("recipe_", "enhancement_")):
+                    elif is_core_candidate(k):
                         a["items"][k] += 1
                         if won:
                             a["item_wins"][k] += 1
@@ -286,33 +447,24 @@ def build(cache_dir, const_dir):
             out.append({"k": k, "n": cnt, "pct": round(100.0 * cnt / n, 1) if n else None, "wr": wr(wins[k], cnt)})
         return out
 
-    # Hero level at which the n-th ability upgrade happens, derived from this patch's data:
-    # for each final hero level, the most common number of upgrades players have made.
+    # Hero level at which the n-th ability upgrade happens, derived from this patch's data.
     by_level = collections.defaultdict(collections.Counter)
     for m in matches:
         for p in m["players"]:
             lv, cnt = p.get("level"), len(p.get("ability_upgrades_arr") or [])
             if lv and cnt:
                 by_level[lv][cnt] += 1
-    upgrades_at_level = {lv: c.most_common(1)[0][0] for lv, c in by_level.items() if sum(c.values()) >= 8}
-    # Few games end below level 7, so early levels have no samples. Below the lowest observed level
-    # we assume one point per level, which matches the observed levels 7-9 (upgrades == level).
-    lowest = min(upgrades_at_level, default=1)
-    if upgrades_at_level.get(lowest) == lowest:
-        for lv in range(1, lowest):
-            upgrades_at_level[lv] = lv
-    point_level = {}
-    for i in range(1, MAX_POINTS + 1):
-        lv = min((lv for lv, cnt in upgrades_at_level.items() if cnt >= i), default=None)
-        point_level[i] = lv
+    upgrades_at_level, point_level = point_schedule(by_level)
 
     heroes_out = []
     total_slots = sum(len(m["players"]) for m in matches)
     for hid, meta in hero_meta.items():
         scopes = {}
-        for scope, a in acc.get(hid, {}).items():
+        hero_acc = acc.get(hid, {})
+        all_n = hero_acc["all"]["n"] if "all" in hero_acc else 0
+        for scope, a in hero_acc.items():
             n = a["n"]
-            if n < MIN_SCOPE_GAMES and scope != "all":
+            if scope != "all" and (n < max(MIN_SCOPE_GAMES, MIN_ROLE_GAMES) or n < all_n * MIN_ROLE_SHARE):
                 continue
             points = []
             for i in sorted(a["points"]):
@@ -320,11 +472,12 @@ def build(cache_dir, const_dir):
                 reached = sum(cnt.values())
                 if reached < max(5, n * 0.3):
                     continue
-                top = cnt.most_common(2)
+                top = cnt.most_common(4)
                 points.append({
                     "i": i + 1, "lvl": point_level.get(i + 1), "reached": reached,
                     "top": [{"k": k, "pct": round(100.0 * v / reached, 1)} for k, v in top],
                 })
+            path = mainstream_path(points, meta["_abil_max"])
             talents = []
             for tier in (1, 2, 3, 4):
                 opts = a["talents"].get(tier, collections.Counter())
@@ -349,6 +502,7 @@ def build(cache_dir, const_dir):
             scopes[scope] = {
                 "n": n, "wr": wr(a["w"], n),
                 "points": points,
+                "path": path,
                 "orders": [dict(o, order=o["k"].split(",")) for o in ranked(a["orders"], a["order_wins"], sum(a["orders"].values()), 3)],
                 "max_first": ranked(a["max_first"], a["max_first_wins"], sum(a["max_first"].values()), 3),
                 "talents": talents,
@@ -382,15 +536,19 @@ def build(cache_dir, const_dir):
         "upgrades_at_level": {str(k): v for k, v in sorted(upgrades_at_level.items())},
         "patch_name": patch_name,
         "has_patch_notes": notes_match,
+        "patch_notes_versions": notes_versions,
         "role_note": "核心/辅助按本队终局净值排名推断：前三为核心，后二为辅助",
         "neutral_note": "中立物品与附魔为比赛结束时携带的那一件",
         "heroes": [{k: v for k, v in h.items() if k not in ("scopes", "abilities")} for h in heroes_out],
     }
     heroes_full = {
-        h["id"]: {"id": h["id"], "abilities": h["abilities"], "scopes": h["scopes"],
+        h["id"]: {"id": h["id"], "abilities": abilities_with_points(h), "scopes": h["scopes"],
                   "patch_notes": hero_meta[h["id"]]["patch_notes"]}
         for h in heroes_out
     }
+    total_points = known_points[0] + sum(unknown_points.values())
+    out["unknown_point_share"] = round(100.0 * sum(unknown_points.values()) / total_points, 2) if total_points else 0.0
+    out["unknown_point_names"] = [k for k, _ in unknown_points.most_common(10)]
     return out, heroes_full
 
 
