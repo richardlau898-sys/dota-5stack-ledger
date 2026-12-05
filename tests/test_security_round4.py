@@ -151,7 +151,10 @@ class TestGoalTargetMustBeFinite(_LocalServerWithoutToken):
     def test_stored_non_finite_targets_are_skipped_when_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "player_goals.json").write_text(
-                '{"1": {"metric": "m", "target": NaN}, "2": {"metric": "m", "target": 3}}', encoding="utf-8")
+                # 坏条目放在前面：原来一条转不成浮点数就抛异常，后面所有人的目标都读不到
+                '{"3": {"metric": "m", "target": 1' + "0" * 400 + '}, "4": {"metric": "m", "target": true}, '
+                '"1": {"metric": "m", "target": NaN}, "2": {"metric": "m", "target": 3}}',
+                encoding="utf-8")
             with patch.object(cloud_store, "get_tmp_reports_dir", return_value=Path(tmp)):
                 goals = cloud_store.cloud_fetch_player_goals({"supabase_url": "", "supabase_key": ""})
         self.assertEqual(sorted(goals), ["2"])

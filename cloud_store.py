@@ -846,10 +846,12 @@ _PLAYER_GOALS_CACHE: Dict[str, Any] = {"url": "", "ts": 0.0, "goals": None}
 
 
 def _finite_goal_target(value):
-    """目标数值：读不出来、NaN 或无穷大时返回 None（这样的目标跳过，免得 /api/init 输出 NaN）。"""
+    """目标数值：读不出来、NaN 或无穷大、布尔值、大到转不成浮点数时返回 None（这样的目标跳过，免得 /api/init 输出 NaN）。"""
+    if isinstance(value, bool):
+        return None
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
