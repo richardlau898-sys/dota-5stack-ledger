@@ -3832,9 +3832,15 @@ function renderMatchOverview(report) {
         ? `🟢 OpenDota 录像级解析已成功 (可点下方「用 ${modelLabel} 重算判词」生成大模型标题)`
         : "🟡 当前仅基础统计 (刚结束的比赛 OpenDota 尚未解析 .dem 录像，系统正自动请求解析)";
     const formattedStartTime = formatMatchStartTime(report);
-    metaEl.textContent = `比赛编号 #${report.match_id} · ${formattedStartTime} · ${
-      report.mode_str || ""
-    } · 当前审视阵营：${sideZh} (${side.toUpperCase()}) · ${statusText}`;
+    metaEl.textContent = [
+      `比赛编号 #${report.match_id}`,
+      formattedStartTime,
+      report.mode_str,
+      `当前审视阵营：${sideZh} (${side.toUpperCase()})`,
+      statusText,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   }
 
   const staleBannerEl = document.getElementById("stale-report-banner");
