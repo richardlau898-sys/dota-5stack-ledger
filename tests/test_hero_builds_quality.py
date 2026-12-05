@@ -5,14 +5,18 @@
 不写 /tmp/dota_reports 和 reports/。
 """
 import collections
+import contextlib
 import gzip
+import io
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import time
 import unittest
 import urllib.error
+from unittest import mock
 
 from tools.hero_builds import build as hb_build
 from tools.hero_builds import fetch_constants as hb_fetch
@@ -503,6 +507,109 @@ class TestFetchConstants(unittest.TestCase):
             self.assertEqual((len(attempts), sleeps), (1, []))
         finally:
             hb_fetch.urllib.request.urlopen = orig
+
+
+class _FakeResp:
+    def __init__(self, body):
+        self.body = body
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestFetchDuringValveOutage(unittest.TestCase):
+    """Valve 出故障时：每个过期英雄文件原来要退避约 3 分钟，127 个英雄要 6 个多小时，远超任务的 40 分钟。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = pathlib.Path(self._tmp.name) / "const"
+        shutil.copytree(CONST, self.out)
+        heroes = json.loads((self.out / "df_herolist.json").read_text(encoding="utf-8"))["result"]["data"]["heroes"]
+        self.hero_ids = [h["id"] for h in heroes]
+        old = time.time() - 48 * 3600  # 上一份英雄数据是两天前的，超过 20 小时，这一轮要重新下载
+        for f in (self.out / "herodata").glob("*.json"):
+            os.utime(f, (old, old))
+        (self.out / "df_patchnoteslist.json").write_text(json.dumps({"patches": [{"patch_name": "7.42"}]}), encoding="utf-8")
+        (self.out / "df_patchnotes").mkdir()
+        shutil.copy(self.out / "df_patchnotes.json", self.out / "df_patchnotes" / "7.42.json")
+        self.now = 0.0
+        self.requests = collections.Counter()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+    def opener(self, herodata_down=True, seconds=1.0):
+        files = {"herolist": "df_herolist.json", "itemlist": "df_itemlist.json", "patchnoteslist": "df_patchnoteslist.json"}
+        snapshot = {f.name: f.read_bytes() for f in self.out.glob("*.json")}
+        snapshot["7.42"] = (self.out / "df_patchnotes" / "7.42.json").read_bytes()
+        snapshot["hero"] = (self.out / "herodata" / "8.json").read_bytes()
+
+        def urlopen(req, timeout=None):
+            url = req.full_url
+            kind = "herodata" if "herodata" in url else "other"
+            self.requests[kind] += 1
+            if kind == "herodata" and herodata_down:
+                self.now += 20  # Cloudflare 522 本身也要等一会儿
+                raise urllib.error.HTTPError(url, 522, "origin timed out", {}, None)
+            self.now += seconds
+            if kind == "herodata":
+                return _FakeResp(snapshot["hero"])
+            for key, name in files.items():
+                if f"datafeed/{key}?" in url:
+                    return _FakeResp(snapshot[name])
+            if "patchnotes?" in url:
+                return _FakeResp(snapshot["7.42"])
+            # OpenDota 常量；样本里没有 heroes.json，给一个最小的
+            return _FakeResp(snapshot.get(url.rsplit("/", 1)[1] + ".json", b'{"1": {"id": 1}}'))
+        return urlopen
+
+    def run_main(self, opener, *args):
+        err = io.StringIO()
+        with mock.patch.object(hb_fetch.urllib.request, "urlopen", opener), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = hb_fetch.main(["--out", str(self.out), *args], clock=self.clock, sleep=self.sleep)
+        return code, err.getvalue()
+
+    def test_three_herodata_failures_stop_herodata_requests(self):
+        code, err = self.run_main(self.opener(), "--budget-minutes", "120")
+        self.assertEqual(code, 0)
+        # 连续 3 个英雄失败（每个 4 次请求）后不再请求英雄数据，其余英雄沿用缓存。
+        self.assertEqual(self.requests["herodata"], hb_fetch.HERODATA_BREAKER * 4)
+        self.assertLess(self.now, 15 * 60, f"用了 {self.now / 60:.0f} 分钟")
+        self.assertIn("in a row", err)
+        self.assertEqual(sorted(int(f.stem) for f in (self.out / "herodata").glob("*.json")), sorted(self.hero_ids))
+
+    def test_whole_step_stops_at_the_time_budget(self):
+        # 默认 10 分钟：到时间后没下载的文件沿用缓存，整步不超过预算加一次请求的超时。
+        code, err = self.run_main(self.opener(herodata_down=False, seconds=30))
+        self.assertEqual(code, 0)
+        self.assertLessEqual(self.now, 10 * 60 + 40)
+        self.assertLess(self.requests["herodata"], len(self.hero_ids))
+        self.assertIn("time budget", err)
+
+    def test_retries_do_not_sleep_past_the_budget(self):
+        code, err = self.run_main(self.opener(), "--budget-minutes", "4")
+        self.assertEqual(code, 0)
+        self.assertLessEqual(self.now, 4 * 60 + 40)
+
+    def test_a_file_never_downloaded_fails_clearly_after_the_budget(self):
+        (self.out / "herodata" / f"{self.hero_ids[-1]}.json").unlink()
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(self.opener(herodata_down=False, seconds=30))
+        self.assertIn(f"herodata/{self.hero_ids[-1]}.json", str(cm.exception))
+        self.assertIn("no cached copy", str(cm.exception))
 
 
 class TestPublishGuard(unittest.TestCase):
