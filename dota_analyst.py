@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from dota_constants_zh import (
     GOLD_REASON_KEYS,
+    HERO_NPC_EN,
     HEROES_ZH,
     ITEMS_ZH,
     LANE_ROLE_ZH,
@@ -278,7 +279,7 @@ def iter_roster_accounts(
 def get_hero_constants_map(allow_network: bool = True) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, int]]:
     """
     返回:
-    1. hero_id -> {"id": int, "npc": str, "slug": str, "short_zh": str, "alias": str, "full_zh": str, "img": str, "icon": str}
+    1. hero_id -> {"id": int, "npc": str, "slug": str, "short_zh": str, "alias": str, "full_zh": str, "en_name": str, "img": str, "icon": str}
     2. npc_dota_hero_xxx -> hero_id
     """
     cache_file = CACHE_DIR / "heroes_constants.json"
@@ -334,24 +335,31 @@ def get_hero_constants_map(allow_network: bool = True) -> Tuple[Dict[int, Dict[s
             "short_zh": short_zh,
             "alias": alias,
             "full_zh": full_zh,
+            "en_name": val.get("localized_name") or (HERO_NPC_EN.get(hid) or ("", ""))[1],
             "img": f"{VALVE_CDN}{img_path}",
             "icon": f"{VALVE_CDN}{icon_path}",
         }
         npc_to_id[npc] = hid
 
-    # 补齐本地常量表里可能存在但未在缓存中的英雄
+    # 补齐缓存里没有的英雄。线上部署不带 .cache/，访客不能联网时整张表都走这里：
+    # 用 HERO_NPC_EN 拼出 npc 名、图片地址和英文名（原来这里全是空字符串，英雄图全是破图）。
     for hid, (short_zh, alias, _) in HEROES_ZH.items():
         if hid not in by_id:
+            npc, en_name = HERO_NPC_EN.get(hid) or ("", "")
+            slug = npc.replace("npc_dota_hero_", "")
             by_id[hid] = {
                 "id": hid,
-                "npc": f"npc_dota_hero_{hid}",
-                "slug": "",
+                "npc": npc or f"npc_dota_hero_{hid}",
+                "slug": slug,
                 "short_zh": short_zh,
                 "alias": alias,
                 "full_zh": f"{short_zh}({alias})",
-                "img": "",
-                "icon": "",
+                "en_name": en_name,
+                "img": f"{VALVE_CDN}/apps/dota2/images/dota_react/heroes/{slug}.png" if slug else "",
+                "icon": f"{VALVE_CDN}/apps/dota2/images/dota_react/heroes/icons/{slug}.png" if slug else "",
             }
+            if npc:
+                npc_to_id.setdefault(npc, hid)
 
     return by_id, npc_to_id
 
