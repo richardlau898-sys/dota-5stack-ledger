@@ -164,35 +164,31 @@ def abilities_with_points(hero):
 def point_schedule(by_level):
     """(upgrades_at_level, point_level) from {final hero level: Counter(points spent)}.
 
-    For each level with enough players, the most common number of points spent. Games that end at a
-    low level are mostly abandons with points left unspent, so their counts run low. Up to the first
-    level that shows an extra point (7.42: two points at level 10), every level gives one point; so
-    from the lowest level below that where the data shows one point per level, lower levels are
-    filled with one point per level, and low counts between there and the extra point are raised to
-    one per level. Then the schedule is kept non-decreasing. The n-th point gets a level only when
-    the level just below it is known too; otherwise it is None (shown as "?"), rather than a guess.
+    Unparsed matches give each player's final (level, points spent) only, so the schedule is inferred:
+    (a) levels 1-9 give one point each (true in every recent patch);
+    (b) from level 10 on, only players who spent at least as many points as the schedule already has
+        for the level below count; fewer means points left unspent (abandons, AFK players);
+    (c) a level needs MIN_LEVEL_SAMPLES such players and then gets their most common count, otherwise
+        it is unknown;
+    (d) the known counts are kept non-decreasing;
+    (e) the i-th point gets the lowest level whose count reaches i, but only when the level just below
+        is known as well (no unknown level between the previous known level and this one). Otherwise
+        the point's level is None, shown as "?". Nothing is guessed.
+    For 7.42 that is two points at level 10 and none at 16, 17, 19, 21-24 and 26.
     """
-    total_players = sum(sum(c.values()) for c in by_level.values())
-    min_samples = max(8, min(MIN_LEVEL_SAMPLES, total_players // 40))
-    known = {lv: c.most_common(1)[0][0] for lv, c in by_level.items() if sum(c.values()) >= min_samples}
-    extra = min((lv for lv, cnt in known.items() if cnt > lv), default=None)
-    before_extra = (lambda lv: extra is None or lv < extra)
-    anchor = min((lv for lv, cnt in known.items() if cnt == lv and before_extra(lv)), default=None)
-    upgrades = dict(known)
-    if anchor is not None:
-        for lv in range(1, anchor):
-            upgrades[lv] = lv
-        for lv, cnt in known.items():
-            if lv > anchor and before_extra(lv) and cnt < lv:
-                upgrades[lv] = lv
-    running = 0
-    for lv in sorted(upgrades):
-        running = max(running, upgrades[lv])
-        upgrades[lv] = running
+    upgrades = {lv: lv for lv in range(1, 10)}
+    floor = upgrades[9]
+    for lv in sorted(lv for lv in by_level if lv >= 10):
+        kept = collections.Counter({cnt: n for cnt, n in by_level[lv].items() if cnt >= floor})
+        if sum(kept.values()) < MIN_LEVEL_SAMPLES:
+            continue
+        # most players; a tie goes to the larger count (the smaller one is more likely a player behind)
+        mode = max(kept, key=lambda cnt: (kept[cnt], cnt))
+        upgrades[lv] = floor = max(floor, mode)
     point_level = {}
     for i in range(1, MAX_POINTS + 1):
         lv = min((lv for lv, cnt in upgrades.items() if cnt >= i), default=None)
-        if lv is not None and lv > 1 and upgrades.get(lv - 1) is None:
+        if lv is not None and lv > 1 and lv - 1 not in upgrades:
             lv = None
         point_level[i] = lv
     return upgrades, point_level

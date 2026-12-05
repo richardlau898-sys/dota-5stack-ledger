@@ -148,32 +148,60 @@ class TestHeroBuildsQualityOnRepeatedFixture(unittest.TestCase):
         self.assertEqual(heroes[busiest["id"]]["scopes"]["all"]["points"], busiest["scopes"]["all"]["points"])
 
 
+# 7.42 的真实加点表（停在每一级的满点玩家加过几次点）：10 级给两点，16、17、19、21–24、26 级不给点。
+SCHEDULE_742 = {lv: lv for lv in range(1, 10)}
+SCHEDULE_742.update({10: 11, 11: 12, 12: 13, 13: 14, 14: 15, 15: 16, 16: 16, 17: 16, 18: 17, 19: 17, 20: 18, 21: 18,
+                     22: 18, 23: 18, 24: 18, 25: 19, 26: 19, 27: 20, 28: 21, 29: 22, 30: 23})
+LABELS_742 = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, 11: 10, 12: 11, 13: 12, 14: 13, 15: 14,
+              16: 15, 17: 18, 18: 20, 19: 25, 20: 27, 21: 28, 22: 29, 23: 30, 24: None, 25: None}
+# 没有 10 级双点的版本（7.41 式）：17、19、21–24 级不给点。
+SCHEDULE_741 = {lv: lv for lv in range(1, 17)}
+SCHEDULE_741.update({17: 16, 18: 17, 19: 17, 20: 18, 21: 18, 22: 18, 23: 18, 24: 18, 25: 19, 26: 20, 27: 21, 28: 22,
+                     29: 23, 30: 24})
+LABELS_741 = {**{i: i for i in range(1, 17)}, 17: 18, 18: 20, 19: 25, 20: 26, 21: 27, 22: 28, 23: 29, 24: 30, 25: None}
+
+
+def _by_level(schedule, n=60, **override):
+    by_level = {lv: collections.Counter({cnt: n}) for lv, cnt in schedule.items()}
+    by_level.update({int(k[1:]): v for k, v in override.items()})
+    return by_level
+
+
 class TestPointSchedule(unittest.TestCase):
-    def test_abandoned_low_levels_are_filled_and_level_10_gives_two_points(self):
-        by_level = {lv: collections.Counter({cnt: 60}) for lv, cnt in PUBLISHED_UPGRADES.items()}
-        _, point_level = hb_build.point_schedule(by_level)
-        self.assertEqual([point_level[i] for i in range(1, 12)], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10])
-        self.assertEqual({i: point_level[i] for i in (12, 16, 17, 18, 19, 20, 23, 24)},
-                         {12: 11, 16: 15, 17: 18, 18: 20, 19: 25, 20: 27, 23: 30, 24: None})
+    def labels(self, by_level):
+        return hb_build.point_schedule(by_level)[1]
 
-    def test_missing_low_levels_give_unknown_labels_not_guesses(self):
-        # 只有 14 级以上有数据时，不知道多出来的那一点在哪一级，前面的加点标「?」。
-        by_level = {lv: collections.Counter({cnt: 60}) for lv, cnt in PUBLISHED_UPGRADES.items() if lv >= 14}
-        _, point_level = hb_build.point_schedule(by_level)
-        self.assertEqual([point_level[i] for i in range(1, 16)], [None] * 15)
-        self.assertEqual((point_level[16], point_level[17]), (15, 18))
+    def test_742_two_points_at_level_10_and_gaps_later(self):
+        self.assertEqual(self.labels(_by_level(SCHEDULE_742)), LABELS_742)
+        # 线上数据包：4、5 级是挂机局（点数没加满），1–3 级没有样本。
+        self.assertEqual(self.labels(_by_level(PUBLISHED_UPGRADES)), LABELS_742)
 
-    def test_abandons_above_the_first_full_level_are_raised(self):
-        by_level = {lv: collections.Counter({cnt: 60}) for lv, cnt in PUBLISHED_UPGRADES.items()}
-        by_level[8] = collections.Counter({5: 60})  # 停在 8 级的多半是挂机局
-        _, point_level = hb_build.point_schedule(by_level)
-        self.assertEqual([point_level[i] for i in range(1, 12)], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10])
+    def test_741_style_schedule_without_a_double_point(self):
+        # 原来没有双点时会把空档等级都抬成每级一点，第 17、19、23 点被标成 17、19、23 级（应为 18、25、29）。
+        self.assertEqual(self.labels(_by_level({lv: c for lv, c in SCHEDULE_741.items() if lv >= 4})), LABELS_741)
+
+    def test_afk_players_at_level_10_do_not_hide_the_double_point(self):
+        # 停在 10 级的挂机玩家（点数远没加满）比正常玩家多，只看众数会是 7 点。
+        diluted = collections.Counter({11: 60, 10: 25, 8: 40, 7: 90, 6: 50, 5: 30})
+        self.assertEqual(diluted.most_common(1)[0][0], 7)
+        labels = self.labels(_by_level(SCHEDULE_742, L10=diluted))
+        self.assertEqual(labels, LABELS_742)
+
+    def test_sparse_levels_give_question_marks_not_guesses(self):
+        # 16、17 级样本不够：第 17 点可能在 17 级也可能在 18 级，标「?」。
+        sparse = collections.Counter({16: 30})
+        labels = self.labels(_by_level(SCHEDULE_742, L16=sparse, L17=sparse))
+        self.assertEqual(labels, {**LABELS_742, 17: None})
+        # 只有 14 级以上有数据：1–9 级每级一点；10–13 级不知道，第 10–15 点标「?」。
+        labels = self.labels({lv: c for lv, c in _by_level(SCHEDULE_742).items() if lv >= 14})
+        self.assertEqual([labels[i] for i in range(1, 18)], list(range(1, 10)) + [None] * 6 + [15, 18])
 
     def test_levels_with_few_samples_are_ignored(self):
-        by_level = {lv: collections.Counter({cnt: 60}) for lv, cnt in PUBLISHED_UPGRADES.items()}
-        by_level[3] = collections.Counter({1: 2})  # 两个挂机玩家不能把 3 级改成 1 次加点
-        _, point_level = hb_build.point_schedule(by_level)
-        self.assertEqual(point_level[3], 3)
+        # 17 级只有 49 名玩家：不够门槛，第 17 点（18 级）的前一级不知道，标「?」；50 名就够了。
+        self.assertIsNone(self.labels(_by_level(SCHEDULE_742, L17=collections.Counter({16: 49})))[17])
+        self.assertEqual(self.labels(_by_level(SCHEDULE_742, L17=collections.Counter({16: 50})))[17], 18)
+        # 19 级只有 49 名玩家且都少加了一点：不能把第 18 点标到 19 级。
+        self.assertEqual(self.labels(_by_level(SCHEDULE_742, L19=collections.Counter({18: 49})))[18], None)
 
 
 class TestSkillHelpers(unittest.TestCase):

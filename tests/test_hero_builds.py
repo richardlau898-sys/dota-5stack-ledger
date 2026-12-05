@@ -53,18 +53,21 @@ class TestHeroBuildsAggregation(unittest.TestCase):
         self.assertTrue(self.index["has_patch_notes"])
 
     def test_upgrade_levels_come_from_the_data(self):
+        # 1–9 级每级一点；10 级起只看加点数不少于上一级的玩家，够 MIN_LEVEL_SAMPLES 人才取众数。
         by_level = collections.defaultdict(collections.Counter)
         for m in self.matches:
             for p in m["players"]:
                 by_level[p["level"]][len(p["ability_upgrades_arr"] or [])] += 1
-        expected = {lv: c.most_common(1)[0][0] for lv, c in by_level.items() if sum(c.values()) >= 8}
+        expected, floor = {lv: lv for lv in range(1, 10)}, 9
+        for lv in sorted(lv for lv in by_level if lv >= 10):
+            kept = collections.Counter({c: n for c, n in by_level[lv].items() if c >= floor})
+            if sum(kept.values()) >= hb_build.MIN_LEVEL_SAMPLES:
+                expected[lv] = floor = max(kept, key=lambda c: (kept[c], c))
         got = {int(k): v for k, v in self.index["upgrades_at_level"].items()}
-        for lv, cnt in expected.items():
-            self.assertEqual(got[lv], cnt, f"level {lv}")
+        self.assertEqual(got, expected)
         levels = sorted(got)
         for a, b in zip(levels, levels[1:]):
             self.assertLessEqual(got[a], got[b])
-            self.assertLessEqual(got[b], b + 1)
 
     def test_talent_text_filled_from_official_numbers(self):
         jugg = self.heroes[8]["scopes"]["all"]["talents"]
