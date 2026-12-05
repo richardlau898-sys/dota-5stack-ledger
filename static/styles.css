@@ -3229,6 +3229,11 @@ select:hover {
   color: var(--dim);
 }
 
+.hero-pool-left > div {
+  /* 名字那一列要能比内容窄，strong 的省略号/换行才会生效 */
+  min-width: 0;
+}
+
 .hero-pool-tag {
   font-size: 10px;
   font-weight: 700;
@@ -4489,7 +4494,7 @@ select:hover {
 
 @media (max-width: 980px) {
   .scrub-minimap-combat-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 
@@ -7562,7 +7567,7 @@ body {
 .verdict-grid.is-single-card,
 .phase-players-grid.is-single-card,
 .micro-hero-exec-grid.is-single-card {
-  grid-template-columns: 1fr !important;
+  grid-template-columns: minmax(0, 1fr) !important;
 }
 
 .verdict-cards-switcher {
@@ -7748,12 +7753,18 @@ body {
   }
 
   .squad-grid-2col {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .hero-pool-item {
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  /* 双排搭档行「劣势路 3+4 · 两个人名」在手机上换行，不截断也不撑出屏幕 */
+  .hero-pool-left strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* 5.3 章节 ① BP 阵容评级卡防挤压 */
@@ -7966,7 +7977,7 @@ body {
   }
 
   .lane-matchup-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .lm-hero-row,
@@ -7984,7 +7995,7 @@ body {
 
   /* 5.9 章节 ⑤ 逐分钟时空回放器手机端紧凑适配 */
   .scrubber-content-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .scrub-player-row {
@@ -8417,7 +8428,7 @@ body {
   .micro-radar-grid,
   .phase-deep-lanes-grid,
   .phase-mid-pillars-strip {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 
@@ -10019,7 +10030,7 @@ body {
   }
 
   .home-hero-actions {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .home-hero-actions .button {

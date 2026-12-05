@@ -15669,7 +15669,7 @@ function renderSquadLedgerSection(squadLedger) {
     const last = nums[nums.length - 1];
     const fmt = (n) => `${signed && n > 0 ? "+" : ""}${Number.isInteger(n) ? n : n.toFixed(2).replace(/\.?0+$/, "")}${suffix}`;
     const dots = coords.map((c, i) => { const [cx, cy] = c.split(","); return `<circle cx="${cx}" cy="${cy}" r="${i === coords.length - 1 ? 2.6 : 1.7}" fill="${stroke}"/>`; }).join("");
-    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;border-top:1px dashed rgba(255,255,255,0.06);"><span style="color:var(--muted);min-width:118px;">${label}</span><svg class="f4-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-label="${label}折线图" style="flex-shrink:0;overflow:visible;"><polyline fill="none" stroke="${stroke}" stroke-width="1.6" points="${coords.join(" ")}" />${dots}</svg><span style="font-variant-numeric:tabular-nums;min-width:74px;text-align:right;color:var(--text);">近局 <b>${escapeHtml(fmt(last))}</b></span></div>`;
+    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;border-top:1px dashed rgba(255,255,255,0.06);"><span style="color:var(--muted);flex:1 1 118px;min-width:0;">${label}</span><svg class="f4-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-label="${label}折线图" style="flex:0 1 ${w}px;min-width:48px;overflow:visible;"><polyline fill="none" stroke="${stroke}" stroke-width="1.6" points="${coords.join(" ")}" />${dots}</svg><span style="font-variant-numeric:tabular-nums;flex:0 0 auto;min-width:74px;text-align:right;color:var(--text);">近局 <b>${escapeHtml(fmt(last))}</b></span></div>`;
   };
   const personalTrendsHtml =
     trendPlayers.length > 0
