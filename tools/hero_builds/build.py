@@ -32,6 +32,10 @@ MIN_ROLE_GAMES = 50
 MIN_ROLE_SHARE = 0.10
 # Hero levels with fewer finished games than this are ignored when deriving the point schedule.
 MIN_LEVEL_SAMPLES = 50
+# The highlighted skill path follows real players' upgrade orders and stops once fewer than this
+# many players (or this share of the tab's games, whichever is larger) are still on it.
+PATH_MIN_PLAYERS = 20
+PATH_MIN_SHARE = 0.02
 # Basic shop items that only exist to be combined (Mithril Hammer, Point Booster ...) are not shown
 # as "core" items even when a game ended with one in the inventory. Blink Dagger is kept: it is
 # also a component (of the upgraded blinks) but is a finished item in its own right.
@@ -116,26 +120,36 @@ def parent_ability(meta, name):
     return cache[name]
 
 
-def mainstream_path(points, abil_max):
-    """One playable skill path: at each point take the most common choice that is still legal.
+def mainstream_path(seqs, seq_wins, games):
+    """The highlighted skill path: the upgrade order the most players really took, as far as enough follow it.
 
-    Highlighting the most common choice of every column independently can ask for an ability more
-    times than it has levels (Pudge's Flesh Heap 7 times), because different players take it at
-    different points.
+    seqs counts each player's sequence of point names (the per-point column names, "__talent__" for
+    a talent, None for an upgrade that could not be named); seq_wins counts the wins of each sequence.
+    At each point take the most common next choice among the players still on the path (ties: higher
+    win rate, then name), keep only those players, and stop before fewer than PATH_MIN_PLAYERS (or
+    PATH_MIN_SHARE of the tab's games) would be left. Every step is a prefix that many players
+    actually played, so the path is legal by construction, with no hero-level, max-level or talent
+    rules written down here (Invoker and Meepo included). Taking each column's most common choice
+    separately is not: it gave Sand King three levels of Sand Storm at hero levels 1-3.
     """
-    taken = collections.Counter()
+    need = max(PATH_MIN_PLAYERS, PATH_MIN_SHARE * games)
+    cands = list(seqs)
     path = []
-    for p in points:
-        choice = None
-        for t in p["top"]:
-            k = t["k"]
-            cap = 4 if k == "__talent__" else abil_max.get(k)
-            if cap is not None and taken[k] < cap:
-                choice = k
-                break
-        if choice:
-            taken[choice] += 1
-        path.append(choice)
+    while True:
+        i = len(path)
+        n, w = collections.Counter(), collections.Counter()
+        for s in cands:
+            if len(s) > i and s[i] is not None:
+                n[s[i]] += seqs[s]
+                w[s[i]] += seq_wins.get(s, 0)
+        if not n:
+            break
+        # Equal counts, so more wins means a higher win rate.
+        best = min(n, key=lambda k: (-n[k], -w[k], k))
+        if n[best] < need:
+            break
+        path.append(best)
+        cands = [s for s in cands if len(s) > i and s[i] == best]
     return path
 
 
@@ -275,6 +289,8 @@ def build(cache_dir, const_dir):
         "items": collections.Counter(), "item_wins": collections.Counter(),
         "boots": collections.Counter(), "boot_wins": collections.Counter(),
         "scepter": 0, "shard": 0,
+        # each player's sequence of point names, for the highlighted path; not written to the bundle
+        "seqs": collections.Counter(), "seq_wins": collections.Counter(),
     }))
 
     hero_meta = {}
@@ -364,7 +380,9 @@ def build(cache_dir, const_dir):
                 levels = collections.Counter()
                 maxed = []
                 talent_tiers_taken = set()
+                point_names = []
                 for i, raw_name in enumerate(seq[:MAX_POINTS]):
+                    point_names.append(None)
                     if raw_name.startswith("special_bonus"):
                         tier = meta["_talent_tier"].get(raw_name)
                         # Past level 25 players also learn the other talent of each tier; only the
@@ -377,12 +395,14 @@ def build(cache_dir, const_dir):
                         a["points"][i]["__talent__"] += 1
                         if won:
                             a["point_wins"][i]["__talent__"] += 1
+                        point_names[i] = "__talent__"
                         continue
                     name = parent_ability(meta, raw_name)
                     if not name:
                         unknown_points[raw_name or "?"] += 1
                         continue
                     known_points[0] += 1
+                    point_names[i] = name
                     a["points"][i][name] += 1
                     if won:
                         a["point_wins"][i][name] += 1
@@ -391,6 +411,9 @@ def build(cache_dir, const_dir):
                         levels[name] += 1
                         if levels[name] == meta["_abil_max"].get(name) and name not in maxed:
                             maxed.append(name)
+                a["seqs"][tuple(point_names)] += 1
+                if won:
+                    a["seq_wins"][tuple(point_names)] += 1
                 if len(basic_seq) >= 10:
                     key = ",".join(basic_seq[:10])
                     a["orders"][key] += 1
@@ -477,7 +500,9 @@ def build(cache_dir, const_dir):
                     "i": i + 1, "lvl": point_level.get(i + 1), "reached": reached,
                     "top": [{"k": k, "pct": round(100.0 * v / reached, 1)} for k, v in top],
                 })
-            path = mainstream_path(points, meta["_abil_max"])
+            walk = mainstream_path(a["seqs"], a["seq_wins"], n)
+            # One entry per column; columns past the end of the walk are not highlighted.
+            path = [walk[p["i"] - 1] if p["i"] <= len(walk) else None for p in points]
             talents = []
             for tier in (1, 2, 3, 4):
                 opts = a["talents"].get(tier, collections.Counter())

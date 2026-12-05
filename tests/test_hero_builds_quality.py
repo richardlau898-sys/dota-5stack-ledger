@@ -74,6 +74,32 @@ def _repeated_cache(tmp, copies):
     return str(out.parent)
 
 
+def _ability_ids(const=CONST):
+    const = pathlib.Path(const)
+    ids = {v: int(k) for k, v in json.loads((const / "ability_ids.json").read_text(encoding="utf-8")).items()}
+    for f in (const / "herodata").glob("*.json"):
+        hero = json.loads(f.read_text(encoding="utf-8"))["result"]["data"]["heroes"][0]
+        for a in (hero.get("abilities") or []) + (hero.get("talents") or []):
+            ids[a["name"]] = a["id"]
+    return ids
+
+
+def _synthetic_cache(tmp, players, const=CONST, patch=61):
+    """Matches made of (hero_id, [ability names in upgrade order], final level) players, ten to a match."""
+    ids = _ability_ids(const)
+    out = pathlib.Path(tmp) / "synthetic" / "matches"
+    out.mkdir(parents=True)
+    for mi in range(0, len(players), 10):
+        ps = []
+        for j, (hid, seq, level) in enumerate(players[mi:mi + 10]):
+            ps.append({"player_slot": j if j < 5 else 128 + j - 5, "hero_id": hid,
+                       "ability_upgrades_arr": [ids[n] for n in seq], "level": level, "net_worth": 10000 - j})
+        m = {"match_id": 9000000000 + mi, "patch": patch, "start_time": 1795280707 + mi, "duration": 2400,
+             "radiant_win": mi % 20 == 0, "avg_rank_tier": 75, "players": ps}
+        (out / f"{m['match_id']}.json").write_text(json.dumps(m), encoding="utf-8")
+    return str(out.parent)
+
+
 class TestHeroBuildsQualityOnRepeatedFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -98,15 +124,12 @@ class TestHeroBuildsQualityOnRepeatedFixture(unittest.TestCase):
             self.assertLess(ups[lv - 1], p["i"])
             self.assertGreaterEqual(ups[lv], p["i"])
 
-    def test_every_scope_has_a_playable_path(self):
+    def test_every_scope_has_a_path_aligned_with_its_columns(self):
         for hid, h in self.heroes.items():
-            caps = {a["key"]: a["max"] or 4 for a in h["abilities"]}
             for scope, s in h["scopes"].items():
                 self.assertIn("path", s, f"{hid}/{scope} 没有主流加点路径")
                 self.assertEqual(len(s["path"]), len(s["points"]))
-                used = collections.Counter(k for k in s["path"] if k)
-                for k, cnt in used.items():
-                    self.assertLessEqual(cnt, 4 if k == "__talent__" else caps.get(k, 4), (hid, scope, k))
+                self.assertNotIn("seqs", s, "只存路径，不存每个玩家的加点序列")
 
     def test_valve_ability_ids_fill_gaps_in_opendota_ids(self):
         # OpenDota 的 ability_ids 跟不上新版本（7.42 人马天赋 1956 缺失），Valve 英雄数据里有。
@@ -169,13 +192,67 @@ class TestSkillHelpers(unittest.TestCase):
         self.assertIsNone(hb_build.parent_ability(sf, "nevermore_frenzy"))
         self.assertIsNone(hb_build.parent_ability(sf, ""))
 
-    def test_mainstream_path_respects_max_levels(self):
-        # 每列各取第一名时，同一个技能会被要求加 5 次以上（线上屠夫的腐肉堆积被标了 7 次）。
-        points = ([{"top": [{"k": "flesh"}, {"k": "rot"}]}] * 6
-                  + [{"top": [{"k": "rot"}, {"k": "flesh"}]}] * 3
-                  + [{"top": [{"k": "__talent__"}, {"k": "rot"}]}] * 5)
-        path = hb_build.mainstream_path(points, {"flesh": 4, "rot": 4})
-        self.assertEqual(path, ["flesh"] * 4 + ["rot"] * 2 + ["rot"] * 2 + [None] + ["__talent__"] * 4 + [None])
+
+
+J_FURY, J_WARD, J_DANCE, J_OMNI = ("juggernaut_blade_fury", "juggernaut_healing_ward",
+                                   "juggernaut_blade_dance", "juggernaut_omni_slash")
+J_TALENT = "special_bonus_unique_juggernaut_5"
+
+
+def _point_names(seq):
+    return ["__talent__" if n.startswith("special_bonus") else n for n in seq]
+
+
+class TestMainstreamPath(unittest.TestCase):
+    """金框必须是真实玩家走过的前缀，而不是每一列各取第一名拼出来的路线。"""
+
+    def _scope(self, seqs, level=11, hero_id=8):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, heroes = hb_build.build(_synthetic_cache(tmp, [(hero_id, s, level) for s in seqs]), CONST)
+        return heroes[hero_id]["scopes"]["all"]
+
+    def test_path_is_a_prefix_real_players_took_when_column_modes_are_unplayable(self):
+        F, W, D, R, T = J_FURY, J_WARD, J_DANCE, J_OMNI, J_TALENT
+        a1 = [F, W, F, D, F, R, F, W, W, T, W]  # 天赋在第 10 点
+        a2 = [F, D, F, W, F, R, F, W, W, W, T]  # 天赋在第 11 点
+        b = [W, F, F, D, F, R, F, D, D, W, T]
+        seqs = [a1] * 26 + [a2] * 25 + [b] * 49
+        s = self._scope(seqs)
+        # 每列第一名是第 1、2、3 点都加剑刃风暴（英雄 1–3 级），谁也加不出来；每个玩家自己的顺序都合法。
+        self.assertEqual([p["top"][0]["k"] for p in s["points"][:3]], [F, F, F])
+        self.assertEqual(len(s["path"]), len(s["points"]))
+        path = [k for k in s["path"] if k]
+        self.assertEqual(s["path"][:len(path)], path, "金框必须是从第 1 点开始连续的一段")
+        followers = sum(1 for seq in seqs if _point_names(seq)[:len(path)] == path)
+        self.assertGreaterEqual(followers, hb_build.PATH_MIN_PLAYERS)
+        self.assertEqual(path, _point_names(a1))
+        self.assertNotIn("seqs", s)
+
+    def test_only_one_talent_at_level_ten(self):
+        F, W, D, R, T = J_FURY, J_WARD, J_DANCE, J_OMNI, J_TALENT
+        g1 = [F, W, F, D, F, R, F, D, D, T, W]
+        g2a = [F, W, F, D, F, R, F, D, W, D, T]
+        g2b = [F, W, F, D, F, R, F, D, D, W, T]
+        s = self._scope([g1] * 40 + [g2a] * 30 + [g2b] * 30)
+        self.assertEqual(s["path"].count("__talent__"), 1)
+        self.assertEqual([k for k in s["path"] if k], _point_names(g1))
+
+    def test_path_stops_when_fewer_than_twenty_players_follow(self):
+        F, W, D, R = J_FURY, J_WARD, J_DANCE, J_OMNI
+        common = [F, W, F, D, F, R, F]
+        s = self._scope([common + [W, W]] * 16 + [common + [D, D]] * 14, level=9)
+        self.assertEqual(len(s["points"]), 9)
+        self.assertEqual(s["path"], common + [None, None])
+
+    def test_ties_go_to_the_higher_win_rate_then_the_name(self):
+        seqs = collections.Counter({("b", "y"): 25, ("a", "x"): 25})
+        self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter({("a", "x"): 5, ("b", "y"): 20}), 50), ["b", "y"])
+        self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter({("a", "x"): 9, ("b", "y"): 9}), 50), ["a", "x"])
+
+    def test_big_scopes_need_two_percent_of_their_games(self):
+        seqs = collections.Counter({("a", "x"): 39, ("b", "y"): 30})
+        self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter(), 2000), [])  # 需要 40 人
+        self.assertEqual(hb_build.mainstream_path(seqs, collections.Counter(), 1000), ["a", "x"])  # 需要 20 人
 
 
 class TestPatchNotesFamily(unittest.TestCase):
@@ -292,6 +369,8 @@ class TestHeroesPageScript(unittest.TestCase):
 
     def test_highlight_follows_the_built_path(self):
         self.assertIn("s.path", self.js)
+        self.assertTrue("最多人真实走过的加点路线，跟到少于 20 人为止" in self.js, "图例要说明金框是真实路线")
+        self.assertFalse("p.top[0].k" in self.js, "没有路径时不能退回到每列第一名")
 
     def test_no_hard_coded_patch_or_wrong_rank_names(self):
         self.assertNotIn("7.42 刚更新", self.js)
