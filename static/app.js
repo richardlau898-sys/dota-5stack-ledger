@@ -411,6 +411,16 @@ function findGrokPlayerEntry(p, report = state.currentReport) {
   if (grokSide && p.side && p.side !== grokSide && p.side !== (grokSide === "radiant" ? "天辉" : "夜魇")) {
     return null;
   }
+  // 先按 slot 对人；没有任何条目是这个 slot 时才按位置/英雄找（引擎位置和判词位置可能不同）
+  // 报告选手用 player_slot，阶段面板选手用 slot；值为空时不按 slot 找（Number(null) 会变成 0）
+  const rawSlot = p.player_slot ?? p.slot;
+  const pSlot = rawSlot === undefined || rawSlot === null || rawSlot === "" ? NaN : Number(rawSlot);
+  const bySlot = Number.isFinite(pSlot)
+    ? grokPlayers.find(
+        (gp) => gp && gp.slot !== undefined && gp.slot !== null && gp.slot !== "" && Number(gp.slot) === pSlot
+      )
+    : null;
+  if (bySlot) return bySlot;
   const heroShort = String(p.hero_short_zh || p.hero_name || "");
   return (
     grokPlayers.find(
@@ -421,7 +431,6 @@ function findGrokPlayerEntry(p, report = state.currentReport) {
         (heroShort.includes(String(gp.hero)) || String(gp.hero).includes(heroShort))
     ) ||
     grokPlayers.find((gp) => gp && Number(gp.pos) === Number(p.pos)) ||
-    grokPlayers.find((gp) => gp && gp.slot !== undefined && Number(gp.slot) === Number(p.player_slot)) ||
     null
   );
 }
@@ -1337,9 +1346,12 @@ function getCanonicalSideRanking(report, targetSide = null) {
   });
 
   const isUnparsedReport = report?.is_parsed === false;
+  // 放弃比赛的玩家不分锅、不进分锅排名
+  const isAbandoned = (p) => Boolean(p && p.abandoned === true);
+  const blameCandidates = own.filter((p) => !isAbandoned(p));
   const blameMap = new Map();
   own.forEach((p) => {
-    if (isUnparsedReport) {
+    if (isUnparsedReport || isAbandoned(p)) {
       blameMap.set(Number(p.player_slot), null);
       return;
     }
@@ -1347,6 +1359,17 @@ function getCanonicalSideRanking(report, targetSide = null) {
     const val = !ownWon && gp && gp.grok_share_pct != null ? gp.grok_share_pct : p.blame_share_pct;
     blameMap.set(Number(p.player_slot), val != null ? Number(Number(val).toFixed(1)) : null);
   });
+  if (!ownWon && !isUnparsedReport && blameCandidates.length < own.length) {
+    // AI 判词也给放弃比赛的玩家分了锅：其余队友的分锅按 100% 重新分配
+    const stayVals = blameCandidates.map((p) => blameMap.get(Number(p.player_slot)));
+    const stayTotal = stayVals.reduce((acc, v) => acc + (v != null ? Number(v) : 0), 0);
+    if (stayTotal > 0 && stayVals.every((v) => v != null)) {
+      blameCandidates.forEach((p) => {
+        const slotNum = Number(p.player_slot);
+        blameMap.set(slotNum, Number(((Number(blameMap.get(slotNum)) * 100) / stayTotal).toFixed(1)));
+      });
+    }
+  }
 
   let contribOrder = [];
   if (Array.isArray(backendRank?.contrib_order_slots) && backendRank.contrib_order_slots.length) {
@@ -1365,10 +1388,12 @@ function getCanonicalSideRanking(report, targetSide = null) {
 
   let blameOrder = [];
   if (Array.isArray(backendRank?.blame_order_slots) && backendRank.blame_order_slots.length) {
-    blameOrder = backendRank.blame_order_slots.map((slot) => bySlot.get(Number(slot))).filter(Boolean);
+    blameOrder = backendRank.blame_order_slots
+      .map((slot) => bySlot.get(Number(slot)))
+      .filter((p) => p && !isAbandoned(p));
   }
-  if (blameOrder.length !== own.length) {
-    blameOrder = [...own].sort(
+  if (blameOrder.length !== blameCandidates.length) {
+    blameOrder = [...blameCandidates].sort(
       (a, b) =>
         (Number(a.blame_rank || 0) && Number(b.blame_rank || 0)
           ? Number(a.blame_rank) - Number(b.blame_rank)
@@ -1377,6 +1402,8 @@ function getCanonicalSideRanking(report, targetSide = null) {
         (getHeroScore100(a, report) ?? 999) - (getHeroScore100(b, report) ?? 999)
     );
   }
+  // 放弃比赛的玩家排在最后（仍保留复盘卡片，分锅为空）
+  blameOrder = blameOrder.concat(own.filter(isAbandoned));
 
   const mvpPlayer =
     (backendRank?.mvp_slot !== undefined ? bySlot.get(Number(backendRank.mvp_slot)) : null) ||
@@ -1424,6 +1451,20 @@ function getCanonicalSideRanking(report, targetSide = null) {
       blameShare: blameMap.get(Number(p.player_slot)) ?? null,
     })),
   };
+}
+
+/**
+ * 败局分锅统一取 getCanonicalSideRanking：放弃比赛的玩家为空，其余队友已按 100% 重新分配；
+ * 报告里找不到这名玩家时退回判词份额 / blame_share_pct。
+ */
+function getCanonicalBlameShare(p, report = state.currentReport) {
+  if (!p || !report) return null;
+  const slotNum = Number(p.player_slot);
+  const side = p.side === "radiant" || p.side === "dire" ? p.side : slotNum < 128 ? "radiant" : "dire";
+  const ranked = getCanonicalSideRanking(report, side).blameMap.get(slotNum);
+  if (ranked !== undefined) return ranked;
+  if (p.abandoned === true) return null;
+  return findGrokPlayerEntry(p, report)?.grok_share_pct ?? p.blame_share_pct ?? null;
 }
 
 /**
@@ -4118,17 +4159,13 @@ function renderKeyNumbersFactCheckSection(report) {
     (side === "radiant" && Boolean(report.radiant_win)) ||
     (side === "dire" && !report.radiant_win);
   const sortedOwn = [...own].sort((a, b) => (a.pos || 9) - (b.pos || 9));
-  const grokByPos = new Map();
-  const grokReviews =
-    report.grok_coaching?.players || report.grok_coaching?.player_reviews || [];
-  grokReviews.forEach((gr) => {
-    if (gr.pos) grokByPos.set(Number(gr.pos), gr);
-  });
+  const ownBlameMap = getCanonicalSideRanking(report, side).blameMap;
 
   // 1. Build 5-player Key Numbers Table Rows (with accurate field mapping + item icons + skill build)
   const numberRowsHtml = sortedOwn
     .map((p) => {
-      const gr = grokByPos.get(Number(p.pos));
+      // 和其它面板一样：判词先按 slot 对人，并检查判词阵营
+      const gr = findGrokPlayerEntry(p, report);
       const rawScore =
         gr?.grok_score ??
         gr?.grok_score_100 ??
@@ -4136,11 +4173,10 @@ function renderKeyNumbersFactCheckSection(report) {
         (p.rating_score != null ? Math.round(Number(p.rating_score) * 10) : null) ??
         (p.mvp_score != null ? Math.round(Number(p.mvp_score)) : null);
       const scoreVal = rawScore != null ? Math.max(15, Math.min(99, Number(rawScore))) : null;
+      // 败局分锅取统一排名里的值（未解析为空；放弃比赛的玩家为空，其余队友已按 100% 重新分配）
       const sharePct = won
         ? gr?.grok_share_pct ?? p.contrib_share_pct ?? null
-        : report.is_parsed === false
-        ? null
-        : gr?.grok_share_pct ?? p.blame_share_pct ?? null;
+        : ownBlameMap.get(Number(p.player_slot)) ?? null;
 
       const pa = p.playstyle_archetype_audit || p.playstyle_audit || {};
       const dba = p.damage_and_build_audit || {};
@@ -14884,7 +14920,7 @@ function renderSingleForensicCard(p, { grokPlayer, isTopCulprit, isMvp }) {
   const gp = grokPlayer || findGrokPlayerEntry(p, state.currentReport);
   const rawContribCard = pWon ? (gp?.grok_share_pct ?? p.contrib_share_pct ?? null) : (p.contrib_share_pct ?? null);
   const contribPct = rawContribCard == null ? null : Number(rawContribCard).toFixed(1);
-  const rawBlame = isUnparsed ? null : (!pWon ? (gp?.grok_share_pct ?? p.blame_share_pct ?? null) : (p.blame_share_pct ?? null));
+  const rawBlame = isUnparsed ? null : (!pWon ? getCanonicalBlameShare(p, state.currentReport) : (p.blame_share_pct ?? null));
   const blamePct = rawBlame == null ? null : Number(rawBlame).toFixed(1);
   const score100 = getHeroScore100(p, state.currentReport);
   const scoreTier = getScore100Tier(score100, pWon);
@@ -15006,7 +15042,11 @@ function renderSingleForensicCard(p, { grokPlayer, isTopCulprit, isMvp }) {
   const copyText = pWon
     ? `【${p.pos_label}庆功表彰】${p.personaname} (${heroShort})：本局评分 ${score100}/100 分，KDA ${p.kda}，GPM ${p.gpm}，胜局贡献 ${contribPct}%。${footerQuote}`
     : `【${p.pos_label}${isRoastCard ? "算账单" : "复盘单"}】${p.personaname} (${heroShort})：本局评分 ${score100}/100 分，KDA ${p.kda}，GPM ${p.gpm}，${
-        blamePct == null ? "未解析不计责任占比" : `${isRoastCard ? "分锅" : "责任"}占比 ${blamePct}%`
+        p.abandoned === true
+          ? "中途放弃比赛，不计责任占比"
+          : blamePct == null
+          ? "未解析不计责任占比"
+          : `${isRoastCard ? "分锅" : "责任"}占比 ${blamePct}%`
       }。${footerQuote}`;
 
   const lh10 = p.laning_10m?.lh10 ?? null;
@@ -15098,6 +15138,8 @@ function renderSingleForensicCard(p, { grokPlayer, isTopCulprit, isMvp }) {
           ${
             pWon
               ? `<span class="blame-badge" style="color:#a8e5a7;border-color:#3a6a40;background:#152317;">🏆 胜局贡献 ${contribPct != null ? `${contribPct}%` : "无数据"} · ${escapeHtml(scoreTier.label)}</span>`
+              : p.abandoned === true
+              ? `<span class="blame-badge">中途放弃比赛 · 不计${isRoastCard ? "分锅" : "责任"} · ${escapeHtml(scoreTier.label)}</span>`
               : blamePct == null
               ? `<span class="blame-badge">${isRoastCard ? "分锅" : "责任"} 无数据 · ${escapeHtml(scoreTier.label)}</span>`
               : `<span class="blame-badge">${isRoastCard ? "背锅" : "责任"} ${blamePct}% · ${escapeHtml(scoreTier.label)}</span>`
@@ -15882,7 +15924,7 @@ function renderSquadLedgerSection(squadLedger) {
     <div class="squad-summary-banner">
       <div class="squad-summary-text">
         <strong>📂 五黑车队跨局荣耀与复盘总账：</strong>
-        历史头号主力 <b style="color:var(--green-light);">${escapeHtml(topCarryMember?.personaname || "—")}</b>（场均评分 ${topCarryMember?.avg_rating || 0} · 拿过 ${topCarryMember?.mvp_count || 0} 次全场 MVP） ｜ ${isRoastSq ? "败局背锅王" : "败局重点复盘对象"} <b style="color:var(--red-light);">${escapeHtml(topCulpritMember?.personaname || "—")}</b>（${isRoastSq ? "败局头号战犯" : "败局主要责任"} ${topCulpritMember?.culprit_count || 0} 次 · 场均${sqBlameWord} ${topCulpritMember?.avg_blame_pct || 0}%）
+        历史头号主力 <b style="color:var(--green-light);">${escapeHtml(topCarryMember?.personaname || "—")}</b>（场均评分 ${topCarryMember?.avg_rating || 0} · 拿过 ${topCarryMember?.mvp_count || 0} 次全场 MVP） ｜ ${isRoastSq ? "败局背锅王" : "败局重点复盘对象"} <b style="color:var(--red-light);">${escapeHtml(topCulpritMember?.personaname || "—")}</b>（${isRoastSq ? "败局头号战犯" : "败局主要责任"} ${topCulpritMember?.culprit_count || 0} 次 · 场均${sqBlameWord} ${topCulpritMember?.avg_blame_pct != null ? `${topCulpritMember.avg_blame_pct}%` : "无数据"}）
       </div>
       <div class="squad-summary-pills">
         <span class="squad-pill">近期组排开黑：${partySum.party_games || 0}局 (${partySum.party_win_rate || 0}%胜率)</span>
@@ -16807,7 +16849,7 @@ function drawVerdictPosterCanvas(
     const topBlameRaw =
       report.is_parsed === false
         ? null
-        : findGrokPlayerEntry(topCulprit, report)?.grok_share_pct ?? topCulprit?.blame_share_pct ?? null;
+        : getCanonicalBlameShare(topCulprit, report);
     ctx.fillStyle = "#e5897a";
     ctx.font = "bold 13px sans-serif";
     ctx.fillText(topBlameRaw == null ? "📋 未解析比赛（不计算分锅）" : "🚨 本局头号背锅侠 (TOP CULPRIT)", 56, 176);
@@ -16846,7 +16888,9 @@ function drawVerdictPosterCanvas(
     const rawRowShare =
       !won && report.is_parsed === false
         ? null
-        : gpRow?.grok_share_pct ?? (won ? p.contrib_share_pct : p.blame_share_pct) ?? null;
+        : won
+        ? gpRow?.grok_share_pct ?? p.contrib_share_pct ?? null
+        : getCanonicalBlameShare(p, report);
     const rowShareTxt = rawRowShare == null ? "无数据" : `${Number(rawRowShare).toFixed(1)}%`;
     const rowScore = getHeroScore100(p, report);
     ctx.fillStyle = isFirst ? (won ? "#182419" : "#201715") : "#181a16";
@@ -16970,7 +17014,9 @@ async function openSinglePlayerPosterDialog(
   const rawSingleShare =
     !won && report.is_parsed === false
       ? null
-      : gp?.grok_share_pct ?? (won ? p.contrib_share_pct : p.blame_share_pct) ?? null;
+      : won
+      ? gp?.grok_share_pct ?? p.contrib_share_pct ?? null
+      : getCanonicalBlameShare(p, report);
   const sharePctTxt = rawSingleShare == null ? "无数据" : `${Number(rawSingleShare).toFixed(1)}%`;
   const shareLabel = won ? "胜局功勋占比" : "败局背锅占比";
   const badgeTitle =
@@ -17085,7 +17131,9 @@ function drawSinglePlayerPosterCanvas(report, p, gp, badgeTitle) {
   const rawSingleShare =
     !won && report.is_parsed === false
       ? null
-      : gp?.grok_share_pct ?? (won ? p.contrib_share_pct : p.blame_share_pct) ?? null;
+      : won
+      ? gp?.grok_share_pct ?? p.contrib_share_pct ?? null
+      : getCanonicalBlameShare(p, report);
   const sharePctTxt = rawSingleShare == null ? "无数据" : `${Number(rawSingleShare).toFixed(1)}%`;
   const isHighPraise = (won && sc100 >= 78) || (!won && sc100 >= 75);
 
@@ -17363,7 +17411,9 @@ function drawNanoBananaIllustratedPosterCanvas(ctxInfo, artData, loadedImg) {
     ? m.avg_contrib_pct
     : !won && report?.is_parsed === false
     ? null
-    : gp?.grok_share_pct ?? (won ? p.contrib_share_pct : p.blame_share_pct) ?? null;
+    : won
+    ? gp?.grok_share_pct ?? p.contrib_share_pct ?? null
+    : getCanonicalBlameShare(p, report);
   const sharePct = rawShareVal != null ? Number(rawShareVal).toFixed(1) : "无数据";
   const isHighPraise = artData.tone !== "roast" && sc100 != null && ((won && sc100 >= 70) || sc100 >= 75);
   const badgeTitle =

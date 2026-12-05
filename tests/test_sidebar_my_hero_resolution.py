@@ -7,7 +7,8 @@
    队友 Merl 5 号位「森海飞霞」为败方 SVP；当该局仅在 squad_ledger.analyzed_matches 中时，
    边栏必须显示「风暴之灵 · 5人黑 · KDA 11/11/11」，绝不能回退显示 SVP「森海飞霞 · 单排 · KDA 比分 ...」。
 2. 匿名比赛 (#8646427108) 无本人账号时，my_hero/my_kda/party_size 输出 None，前端显示「无数据」，
-   绝不冒用 mvp_hero「狙击手」或伪造「单排」「0/0/0」。
+   绝不冒用 mvp_hero「狙击手」或伪造「单排」「0/0/0」。原报告没有本方视角，不进总账；
+   这两项检查用补上本方阵营的副本（模拟车队成员都隐藏了战绩）。
 3. 未带口令的离线缓存 (allow_network=False) 不得污染带口令请求 (allow_network=True) 的实时拉取。
 4. 前端 /api/init 与 /api/player 请求在本地存有车队口令时必须附带 X-Team-Token 请求头。
 """
@@ -30,12 +31,20 @@ class TestSidebarMyHeroResolution(unittest.TestCase):
     def setUp(self) -> None:
         self.roster = json.loads((REPO_ROOT / "roster.json").read_text(encoding="utf-8"))
 
-    def _build_sample_ledger(self) -> dict:
+    def _build_sample_ledger(self, anon_with_team_side: bool = True) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             for mid in (9083213997, 8646427108):
                 src = REPO_ROOT / "reports" / f"match_{mid}.json"
                 shutil.copy2(src, tmp_dir / src.name)
+            if anon_with_team_side:
+                # #8646427108 原报告没有本方视角（user_team_side=None），总账不计入（见 T4-2）。
+                # 这里模拟「车队成员都隐藏了战绩、但已知本方阵营」：本人字段必须输出 None，不能冒用 MVP。
+                anon_path = tmp_dir / "match_8646427108.json"
+                anon = json.loads(anon_path.read_text(encoding="utf-8"))
+                anon["user_team_side"] = anon["focus_side"]
+                anon["has_team_perspective"] = True
+                anon_path.write_text(json.dumps(anon, ensure_ascii=False), encoding="utf-8")
             with (
                 patch.object(cloud_store, "cloud_fetch_match_players", return_value=[]),
                 patch.object(cloud_store, "cloud_fetch_player_goals", return_value={}),
@@ -63,6 +72,11 @@ class TestSidebarMyHeroResolution(unittest.TestCase):
         self.assertIsNone(m_anon.get("my_grok_share_pct"))
         self.assertIsNone(m_anon.get("party_size"))
         self.assertIsNone(m_anon.get("party_label"))
+
+    def test_ledger_skips_anonymous_match_without_team_side(self) -> None:
+        ledger = self._build_sample_ledger(anon_with_team_side=False)
+        mids = [int(m["match_id"]) for m in ledger["analyzed_matches"]]
+        self.assertEqual(mids, [9083213997], "没有本方视角的匿名比赛不计入总账")
 
     def test_sidebar_renders_my_hero_not_mvp_hero_when_not_in_recent_matches(self) -> None:
         ledger = self._build_sample_ledger()

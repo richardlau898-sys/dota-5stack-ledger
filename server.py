@@ -37,6 +37,7 @@ from ai_coach_engine import (
     call_llm_coach_review,
     call_llm_pregame_coach,
     call_nano_banana_poster_art,
+    coaching_side,
     get_llm_status_safe,
 )
 from cloud_store import (
@@ -431,16 +432,22 @@ def _hydrate_grok_from_caches(
     """Attach the newest grok_coaching from /tmp, reports/coaching-*.json, or Supabase Cloud DB if report lacks it."""
     if not isinstance(report, dict):
         return report
-    if _has_complete_grok_coaching(report.get("grok_coaching")):
-        return report
-
     side = report.get("focus_side") or "dire"
+    if _has_complete_grok_coaching(report.get("grok_coaching")):
+        # 已有的判词属于本方才直接用；是对方阵营的（例如本方阵营判定变了）就丢掉重新找
+        if coaching_side(report["grok_coaching"]) in (None, side):
+            return report
+        report.pop("grok_coaching", None)
+
     for cdir in (_get_tmp_reports_dir(), REPORTS_DIR):
         for s_candidate in (side, "radiant", "dire"):
             cf = cdir / f"coaching-{match_id}-{s_candidate}.json"
             if cf.exists():
                 try:
                     c_data = json.loads(cf.read_text(encoding="utf-8"))
+                    # 文件里的阵营和本方不一致（例如只有对方的判词）时不用
+                    if coaching_side(c_data) not in (None, side):
+                        continue
                     if isinstance(c_data, dict) and isinstance(c_data.get("players"), list) and len(c_data["players"]) >= 5:
                         report["grok_coaching"] = c_data
                         if _has_complete_grok_coaching(c_data):
@@ -453,6 +460,8 @@ def _hydrate_grok_from_caches(
             cloud_rep = cloud_fetch_match_report(match_id, persist_tmp=False)
             if isinstance(cloud_rep, dict) and isinstance(cloud_rep.get("grok_coaching"), dict):
                 c_gc = cloud_rep["grok_coaching"]
+                if coaching_side(c_gc) not in (None, side):
+                    return report
                 if _has_complete_grok_coaching(c_gc) or not report.get("grok_coaching"):
                     report["grok_coaching"] = c_gc
         except Exception:
@@ -801,7 +810,10 @@ def get_or_build_match_report(
             if fallback_unparsed_rep:
                 return sanitize_report_mixed_english(fallback_unparsed_rep)
             if stale_cached_rep:
-                return sanitize_report_mixed_english(stale_cached_rep)
+                # 重算失败只能返回旧版本报告，和只读路径一样标 stale
+                stale_out = sanitize_report_mixed_english(stale_cached_rep)
+                stale_out["stale"] = True
+                return stale_out
             raise
 
     if not already_analyzed and raw_match and not match_has_roster_player(raw_match, roster, allow_anonymous=True):
@@ -810,12 +822,17 @@ def get_or_build_match_report(
     report = analyze_match_data(raw_match, roster, focus_account_id=aid)
 
     # Preserve existing deep Grok coaching from cache only (GET/build never calls LLM; only POST /api/llm_review does)
+    # 只沿用和新报告本方阵营一致的旧判词（旧文件没有 side 时按 slot 判断，再不行看旧报告的 focus_side）
+    new_focus_side = report.get("focus_side") or "dire"
     existing_grok = None
     for jc in (tmp_json_cache, json_cache):
         if jc.exists():
             try:
                 old_d = json.loads(jc.read_text(encoding="utf-8"))
                 if isinstance(old_d, dict) and _has_complete_grok_coaching(old_d.get("grok_coaching")):
+                    old_side = coaching_side(old_d["grok_coaching"]) or old_d.get("focus_side")
+                    if old_side not in (None, new_focus_side):
+                        continue
                     existing_grok = old_d["grok_coaching"]
                     break
             except Exception:
