@@ -599,8 +599,9 @@ select:hover {
   color: #191814;
   background: var(--gold);
   padding: 2px 7px;
-  white-space: nowrap;
-  flex-shrink: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .grok-banner-title {
@@ -3228,6 +3229,11 @@ select:hover {
   color: var(--dim);
 }
 
+.hero-pool-left > div {
+  /* 名字那一列要能比内容窄，strong 的省略号/换行才会生效 */
+  min-width: 0;
+}
+
 .hero-pool-tag {
   font-size: 10px;
   font-weight: 700;
@@ -3793,7 +3799,7 @@ select:hover {
   .pregame-draft-board,
   .pregame-winloss-grid,
   .pregame-stages-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .phase-players-grid,
   .pregame-roles-grid {
@@ -3801,7 +3807,7 @@ select:hover {
   }
   .forensic-visual-row,
   .forensic-prose-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .forensic-metrics-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -3822,7 +3828,7 @@ select:hover {
     grid-column: 1 / -1;
   }
   .minimap-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .phase-players-grid,
   .pregame-roles-grid,
@@ -3830,7 +3836,7 @@ select:hover {
   .draft-dims-grid,
   .form-row-2,
   .form-row-3 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -4289,7 +4295,7 @@ select:hover {
 @media (max-width: 1024px) {
   .micro-hero-exec-grid,
   .micro-grid-2col {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .micro-kpi-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4488,7 +4494,7 @@ select:hover {
 
 @media (max-width: 980px) {
   .scrub-minimap-combat-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 
@@ -4834,7 +4840,7 @@ select:hover {
 
 @media (max-width: 1120px) {
   .scrubber-content-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .scrub-player-row {
     grid-template-columns: 26px 150px 1fr 86px;
@@ -5197,7 +5203,7 @@ select:hover {
 @media (max-width: 960px) {
   .verdict-stages-grid,
   .verdict-highlight-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -5724,7 +5730,7 @@ dialog::backdrop {
   .fs-stages-grid-2x2,
   .fs-charts-matrix-2x2,
   .fs-minimap-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -6313,7 +6319,7 @@ dialog::backdrop {
    ========================================================================= */
 @media (max-width: 1180px) {
   .verdict-grid.verdict-grid-3col {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .home-matches-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6439,7 +6445,7 @@ dialog::backdrop {
   }
 
   .home-matches-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
 
@@ -6578,7 +6584,7 @@ dialog::backdrop {
 
   /* 章节 ① 顶部亮点指标卡片双列紧凑排列 */
   .verdict-highlight-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
 
@@ -7517,11 +7523,11 @@ dialog::backdrop {
 
 @media (max-width: 960px) {
   .tf-causes-list {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .tf-scene-split-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .tf-dmg-tug {
@@ -7561,7 +7567,7 @@ body {
 .verdict-grid.is-single-card,
 .phase-players-grid.is-single-card,
 .micro-hero-exec-grid.is-single-card {
-  grid-template-columns: 1fr !important;
+  grid-template-columns: minmax(0, 1fr) !important;
 }
 
 .verdict-cards-switcher {
@@ -7747,12 +7753,18 @@ body {
   }
 
   .squad-grid-2col {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .hero-pool-item {
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  /* 双排搭档行「劣势路 3+4 · 两个人名」在手机上换行，不截断也不撑出屏幕 */
+  .hero-pool-left strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* 5.3 章节 ① BP 阵容评级卡防挤压 */
@@ -7965,7 +7977,7 @@ body {
   }
 
   .lane-matchup-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .lm-hero-row,
@@ -7983,7 +7995,7 @@ body {
 
   /* 5.9 章节 ⑤ 逐分钟时空回放器手机端紧凑适配 */
   .scrubber-content-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .scrub-player-row {
@@ -8416,7 +8428,7 @@ body {
   .micro-radar-grid,
   .phase-deep-lanes-grid,
   .phase-mid-pillars-strip {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 
@@ -8629,7 +8641,7 @@ body {
 
 @media (max-width: 960px) {
   .phase-mid-pillars-strip {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -9953,7 +9965,7 @@ body {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .ws-factcheck-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -10018,7 +10030,7 @@ body {
   }
 
   .home-hero-actions {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .home-hero-actions .button {
@@ -10088,3 +10100,15 @@ body {
 
 
 
+
+/* 按需加载的报告区块：还没读到这一场的数据时盖住旧内容 */
+[data-part-status] > * { display: none !important; }
+[data-part-status]::before {
+  display: block;
+  padding: 18px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+[data-part-status="loading"]::before { content: "正在读取这一场的数据…"; }
+[data-part-status="error"]::before { content: "这部分数据没读出来，请检查网络后重新点一下这个标签页。"; color: #e07a6a; }

@@ -57,22 +57,24 @@ def build_updated_vercel_json(vercel_text: str, js_hash: str, css_hash: str) -> 
     for rw in cfg.get("rewrites") or []:
         src = rw.get("source", "")
         dst = rw.get("destination", "")
-        if dst == "/static/app.js" and src != "/app.js":
+        # 目标里保留指纹：Vercel 把所有请求交给 Python 函数，函数只有看到带指纹的文件名，
+        # 才会回 immutable 的长缓存；改写成 /static/app.js 时它只能回 no-cache。
+        if re.fullmatch(r"/static/app(?:\.[0-9a-f]+)?\.js", dst) and src != "/app.js":
             if not replaced_js:
-                new_rewrites.append({"source": f"/app.{js_hash}.js", "destination": "/static/app.js"})
+                new_rewrites.append({"source": f"/app.{js_hash}.js", "destination": f"/static/app.{js_hash}.js"})
                 replaced_js = True
             continue
-        if dst == "/static/styles.css" and src != "/styles.css":
+        if re.fullmatch(r"/static/styles(?:\.[0-9a-f]+)?\.css", dst) and src != "/styles.css":
             if not replaced_css:
-                new_rewrites.append({"source": f"/styles.{css_hash}.css", "destination": "/static/styles.css"})
+                new_rewrites.append({"source": f"/styles.{css_hash}.css", "destination": f"/static/styles.{css_hash}.css"})
                 replaced_css = True
             continue
         new_rewrites.append(rw)
 
     if not replaced_js:
-        new_rewrites.insert(1, {"source": f"/app.{js_hash}.js", "destination": "/static/app.js"})
+        new_rewrites.insert(1, {"source": f"/app.{js_hash}.js", "destination": f"/static/app.{js_hash}.js"})
     if not replaced_css:
-        new_rewrites.insert(2, {"source": f"/styles.{css_hash}.css", "destination": "/static/styles.css"})
+        new_rewrites.insert(2, {"source": f"/styles.{css_hash}.css", "destination": f"/static/styles.{css_hash}.css"})
     cfg["rewrites"] = new_rewrites
     return json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
 
