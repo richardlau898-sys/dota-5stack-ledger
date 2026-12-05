@@ -17647,7 +17647,7 @@ function switchWorkspaceMode(mode, { pushUrl = true, animate = true } = {}) {
       renderPregameSlots();
       renderPregameHeroGrid();
       if (!state.pregamePlan) {
-        requestAndRenderPregamePlan({ useLlm: false });
+        requestAndRenderPregamePlan({ useLlm: false, auto: true });
       }
     } else if (validMode === "home") {
       renderHomeWorkspace();
@@ -17683,7 +17683,7 @@ function initPregameWorkspace() {
   renderPregameSlots();
   renderPregameHeroGrid();
   if (state.workspaceMode === "pregame" && !state.pregamePlan) {
-    requestAndRenderPregamePlan({ useLlm: false });
+    requestAndRenderPregamePlan({ useLlm: false, auto: true });
   }
 }
 
@@ -17996,25 +17996,58 @@ function renderPregameHeroGrid() {
 
       renderPregameSlots();
       renderPregameHeroGrid();
-      requestAndRenderPregamePlan({ useLlm: false });
+      schedulePregamePlan();
     });
   });
 }
 
-async function requestAndRenderPregamePlan({ useLlm = false } = {}) {
+// 连点几个英雄时只在停下来以后请求一次（每次请求服务器要算好几秒）。
+const PREGAME_PLAN_DEBOUNCE_MS = 400;
+let pregamePlanDebounceTimer = null;
+function schedulePregamePlan() {
+  if (pregamePlanDebounceTimer) clearTimeout(pregamePlanDebounceTimer);
+  pregamePlanDebounceTimer = setTimeout(() => {
+    pregamePlanDebounceTimer = null;
+    requestAndRenderPregamePlan({ useLlm: false });
+  }, PREGAME_PLAN_DEBOUNCE_MS);
+}
+
+function friendlyPregameError(err) {
+  const msg = String((err && err.message) || "");
+  if ((err && err.name === "TypeError") || /Failed to fetch|NetworkError|Load failed/i.test(msg)) {
+    return "连不上服务器，请检查网络后重试";
+  }
+  if (err && err.name === "SyntaxError") return "服务器返回的内容读不出来，请稍后再试";
+  return msg || "未知错误";
+}
+
+// auto：打开页面时自动生成，不是用户点的。没有口令时只在输出区说明，不弹口令框。
+async function requestAndRenderPregamePlan({ useLlm = false, auto = false } = {}) {
   const out = document.getElementById("pregame-plan-output");
   if (!out) return;
-
-  state.pregamePlanSeq = (state.pregamePlanSeq || 0) + 1;
-  const reqSeq = state.pregamePlanSeq;
-  const reqMatchId = Number(state.currentMatchId || 0);
 
   const validOwn = (state.pregameOwnPicks || []).filter((x) => Number(x.hero_id) > 0);
   const validEnemy = (state.pregameEnemyPicks || []).filter((x) => Number(x.hero_id) > 0);
   const reqPickSig = JSON.stringify({ own: validOwn, enemy: validEnemy });
   if (validOwn.length === 0) {
+    state.pregamePlanSeq = (state.pregamePlanSeq || 0) + 1;
+    state.pregamePlanInflightKey = null;
+    out.setAttribute("aria-busy", "false");
     out.innerHTML = `<div class="empty-state">请至少在上方点选本方 1~5 号位英雄，作战室将立即生成本局配合连招与前中后期作战纲领。</div>`;
     return;
+  }
+
+  // 作战方案只跟双方英雄有关，跟当前打开的是哪场比赛无关。
+  // 同样的阵容已经在请求中就不再发一次（打开 /pregame 时切换模式和初始化会各调一次）。
+  const reqKey = `${reqPickSig}|${useLlm ? "llm" : "rule"}`;
+  if (!useLlm && state.pregamePlanInflightKey === reqKey) return;
+
+  state.pregamePlanSeq = (state.pregamePlanSeq || 0) + 1;
+  const reqSeq = state.pregamePlanSeq;
+  state.pregamePlanInflightKey = reqKey;
+  out.setAttribute("aria-busy", "true");
+  if (!state.pregamePlan) {
+    out.innerHTML = `<div class="empty-state">⏳ 正在生成本局作战方案…</div>`;
   }
 
   const grokBtn = document.getElementById("btn-pregame-grok");
@@ -18033,19 +18066,21 @@ async function requestAndRenderPregamePlan({ useLlm = false } = {}) {
         use_llm: Boolean(useLlm),
       }),
     });
-    if (reqSeq !== state.pregamePlanSeq || Number(state.currentMatchId || 0) !== reqMatchId) return;
+    if (reqSeq !== state.pregamePlanSeq) return;
     const data = await res.json();
     const curOwn = (state.pregameOwnPicks || []).filter((x) => Number(x.hero_id) > 0);
     const curEnemy = (state.pregameEnemyPicks || []).filter((x) => Number(x.hero_id) > 0);
     const curPickSig = JSON.stringify({ own: curOwn, enemy: curEnemy });
-    if (
-      reqSeq !== state.pregamePlanSeq ||
-      Number(state.currentMatchId || 0) !== reqMatchId ||
-      curPickSig !== reqPickSig
-    ) {
+    if (reqSeq !== state.pregamePlanSeq || curPickSig !== reqPickSig) {
       return;
     }
-    if (promptTeamTokenOn401(res, data)) return;
+    if (res?.status === 401 || data?.need_team_token) {
+      if (!state.pregamePlan) {
+        out.innerHTML = `<div class="empty-state">🔒 赛前作战室需要车队口令。在设置里输入口令后，点任意英雄即可生成作战方案。</div>`;
+      }
+      if (!auto) promptTeamTokenOn401(res, data);
+      return;
+    }
     if (!data.ok) throw new Error(data.error || "生成赛前作战方案失败");
     state.pregamePlan = data.plan;
     renderPregamePlanOutput(data.plan);
@@ -18057,8 +18092,18 @@ async function requestAndRenderPregamePlan({ useLlm = false } = {}) {
       }
     }
   } catch (err) {
-    showToast(`赛前作战室推演失败: ${err.message}`);
+    if (reqSeq === state.pregamePlanSeq) {
+      const reason = friendlyPregameError(err);
+      showToast(`赛前作战方案没生成出来：${reason}`);
+      if (!state.pregamePlan) {
+        out.innerHTML = `<div class="empty-state">作战方案没生成出来（${escapeHtml(reason)}）。换个英雄或稍后再试。</div>`;
+      }
+    }
   } finally {
+    if (reqSeq === state.pregamePlanSeq) {
+      state.pregamePlanInflightKey = null;
+      out.setAttribute("aria-busy", "false");
+    }
     if (useLlm && grokBtn && reqSeq === state.pregamePlanSeq) {
       grokBtn.disabled = false;
       grokBtn.textContent = `🧠 呼叫 ${getCoachModelDisplayName()} 深度推演本局战术`;
