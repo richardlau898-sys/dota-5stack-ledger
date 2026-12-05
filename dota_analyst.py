@@ -44,7 +44,9 @@ from dota_constants_zh import (
 from ai_coach_engine import (
     assign_team_blame_percentages,
     build_four_stage_narrative,
+    coaching_side,
     evaluate_player_deeply,
+    is_abandoned_player,
     select_match_mvp_and_culprit,
 )
 
@@ -52,7 +54,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache"
 ROSTER_FILE = BASE_DIR / "roster.json"
 REPORTS_DIR = BASE_DIR / "reports"
-ENGINE_VERSION = "2026.11.t3.2"
+ENGINE_VERSION = "2026.12.t4.2"
 SITE_NAME = "刀塔账房"
 SITE_SUBTITLE = "五黑战后复盘与赛前作战室"
 
@@ -883,7 +885,8 @@ def extract_rich_items_and_abilities(
 
     # Extract detailed spell/item/right-click damage breakdown from damage_inflictor
     damage_inflictor: Dict[str, Any] = p.get("damage_inflictor") or {}
-    total_hero_dmg = max(1, int(p.get("hero_damage") or sum(int(v or 0) for v in damage_inflictor.values()) or 1))
+    # 占比的分母是各来源正伤害之和（hero_damage 可能小于各来源之和，用它做分母会超过 100%）
+    total_hero_dmg = max(1, sum(int(v or 0) for v in damage_inflictor.values() if int(v or 0) > 0))
     damage_by_source_rich: List[Dict[str, Any]] = []
     for inf_key, dmg_val in sorted(damage_inflictor.items(), key=lambda x: int(x[1] or 0), reverse=True):
         dmg_int = int(dmg_val or 0)
@@ -965,6 +968,8 @@ def build_three_phases_breakdown(
     xp_adv = match.get("radiant_xp_adv") or []
     objectives = match.get("objectives") or []
     sign = 1 if focus_side == "radiant" else -1
+    # 未解析比赛没有击杀/阵亡日志和建筑、肉山记录，阶段内的这些计数输出 None，界面显示无数据
+    is_parsed = bool(match.get("version"))
 
     # 从所有人的 kills_log 反推每个人的英雄被杀时间点 (若原始数据无 deaths_log)
     inferred_deaths_by_npc: Dict[str, List[Dict[str, Any]]] = {}
@@ -1037,9 +1042,9 @@ def build_three_phases_breakdown(
                 })
             elif otype == "building_kill":
                 bkey = str(obj.get("key") or "")
-                # goodguys 建筑被毁代表 dire 拆塔
+                # 只数防御塔（兵营、遗迹不算推塔）；goodguys 建筑被毁代表 dire 拆塔
                 destroyed_side = "radiant" if "goodguys" in bkey else ("dire" if "badguys" in bkey else "")
-                if destroyed_side:
+                if destroyed_side and "tower" in bkey:
                     if destroyed_side != focus_side:
                         towers_for += 1
                     else:
@@ -1163,8 +1168,8 @@ def build_three_phases_breakdown(
                 "dn_gain": dn_gain,
                 "hero_damage_gain": hd_gain,
                 "tower_damage_gain": td_gain,
-                "kills_count": len(kills_in_phase),
-                "deaths_count": len(deaths_in_phase),
+                "kills_count": len(kills_in_phase) if is_parsed else None,
+                "deaths_count": len(deaths_in_phase) if is_parsed else None,
                 "kills_events": kills_in_phase,
                 "deaths_events": deaths_in_phase,
                 "obs_placed": obs_cnt,
@@ -1186,10 +1191,10 @@ def build_three_phases_breakdown(
                 "xp_diff_start": xp_start,
                 "xp_diff_end": xp_end,
                 "xp_diff_change": xp_delta,
-                "towers_taken": towers_for,
-                "towers_lost": towers_against,
-                "roshan_taken": rosh_for,
-                "roshan_lost": rosh_against,
+                "towers_taken": towers_for if is_parsed else None,
+                "towers_lost": towers_against if is_parsed else None,
+                "roshan_taken": rosh_for if is_parsed else None,
+                "roshan_lost": rosh_against if is_parsed else None,
             },
             "events": phase_events,
             "players": phase_players,
@@ -1199,7 +1204,7 @@ def build_three_phases_breakdown(
 
 
 def load_cached_grok_coaching(match_id: int, side: str) -> Optional[Dict[str, Any]]:
-    """读取已缓存的 Grok 结构化教练复盘 JSON (若存在)"""
+    """读取已缓存的 Grok 结构化教练复盘 JSON (若存在)；文件里的阵营和本方不一致时不用"""
     candidates = [
         REPORTS_DIR / f"coaching-{match_id}-{side}.json",
         REPORTS_DIR / f"coaching-{match_id}-dire.json",
@@ -1208,9 +1213,13 @@ def load_cached_grok_coaching(match_id: int, side: str) -> Optional[Dict[str, An
     for path in candidates:
         if path.exists():
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
-                pass
+                continue
+            file_side = coaching_side(data)
+            if file_side is not None and file_side != side:
+                continue
+            return data
     return None
 
 
@@ -1244,20 +1253,35 @@ def analyze_match_data(
         for acc_id in m["account_ids"]
     }
 
-    focus_party_ids = set()
-    user_team_side = None
+    # 本方阵营：主视角账号在场时取它所在的一方；不在场时取花名册成员多的一方（人数相同取 slot 顺序第一个成员所在方）。
+    # 只有本方成员的 party_id 才算「同车队队友」。
+    roster_cnt_by_side = {"radiant": 0, "dire": 0}
+    party_ids_by_side: Dict[str, set] = {"radiant": set(), "dire": set()}
+    main_side = None
+    first_roster_side = None
     for p in players:
         aid = p.get("account_id")
         aid_int = int(aid) if isinstance(aid, int) or (isinstance(aid, str) and aid.isdigit()) else None
         is_rad = p.get("isRadiant") or (p.get("player_slot", 0) < 128)
+        p_side = "radiant" if is_rad else "dire"
         if aid_int and (aid_int == main_id or aid_int in member_by_aid):
+            roster_cnt_by_side[p_side] += 1
+            if first_roster_side is None:
+                first_roster_side = p_side
             if p.get("party_id") is not None and (p.get("party_size") or 1) > 1:
-                focus_party_ids.add(p.get("party_id"))
+                party_ids_by_side[p_side].add(p.get("party_id"))
             if aid_int == main_id or (aid_int in member_by_aid and member_by_aid[aid_int]["is_main"]):
-                user_team_side = "radiant" if is_rad else "dire"
-            elif user_team_side is None:
-                user_team_side = "radiant" if is_rad else "dire"
+                main_side = p_side
 
+    if main_side is not None:
+        user_team_side = main_side
+    elif roster_cnt_by_side["radiant"] != roster_cnt_by_side["dire"]:
+        user_team_side = "radiant" if roster_cnt_by_side["radiant"] > roster_cnt_by_side["dire"] else "dire"
+    else:
+        user_team_side = first_roster_side
+    focus_party_ids = party_ids_by_side[user_team_side] if user_team_side else set()
+
+    # 场上没有花名册成员（或成员都隐藏了战绩）时没有本方视角：页面仍按胜方展示，总账和统计跳过这场
     focus_side_resolved = user_team_side or ("radiant" if radiant_win else "dire")
 
     match_overrides_map = (
@@ -1517,6 +1541,7 @@ def analyze_match_data(
                 "personaname": persona,
                 "friend_tag": friend_tag,
                 "is_me": is_me,
+                "abandoned": is_abandoned_player(p),
                 "party_size": int(p["party_size"]) if p.get("party_size") is not None else None,
                 "rank": get_rank_name(p.get("rank_tier")),
                 "hero_id": hid,
@@ -1841,20 +1866,20 @@ def analyze_match_data(
                 "lane_gold_gain": lp.get("gold_gain") or 0,
                 "lane_hdmg_gain": l_hdmg,
                 "lane_hdmg_share_pct": round(l_hdmg / team_lane_hdmg * 100.0, 1) if is_parsed else None,
-                "lane_kills": lp.get("kills_count") or 0,
-                "lane_deaths": lp.get("deaths_count") or 0,
+                "lane_kills": (lp.get("kills_count") or 0) if is_parsed else None,
+                "lane_deaths": (lp.get("deaths_count") or 0) if is_parsed else None,
                 "mid_gold_gain": m_gold,
                 "mid_hdmg_gain": m_hdmg,
                 "mid_gold_share_pct": round(m_gold / team_mid_gold * 100.0, 1) if is_parsed else None,
                 "mid_hdmg_share_pct": round(m_hdmg / team_mid_hdmg * 100.0, 1) if is_parsed else None,
-                "mid_kills": mp.get("kills_count") or 0,
-                "mid_deaths": mp.get("deaths_count") or 0,
+                "mid_kills": (mp.get("kills_count") or 0) if is_parsed else None,
+                "mid_deaths": (mp.get("deaths_count") or 0) if is_parsed else None,
                 "late_gold_gain": lt_gold,
                 "late_hdmg_gain": lt_hdmg,
                 "late_gold_share_pct": round(lt_gold / team_late_gold * 100.0, 1) if is_parsed else None,
                 "late_hdmg_share_pct": round(lt_hdmg / team_late_hdmg * 100.0, 1) if is_parsed else None,
-                "late_kills": ltp.get("kills_count") or 0,
-                "late_deaths": ltp.get("deaths_count") or 0,
+                "late_kills": (ltp.get("kills_count") or 0) if is_parsed else None,
+                "late_deaths": (ltp.get("deaths_count") or 0) if is_parsed else None,
                 "tf_total_count": len(key_teamfights),
                 "tf_zero_dmg_afk_count": tf_afk_cnt,
                 "tf_zero_dmg_gold_farmed": tf_afk_gold,
@@ -1933,6 +1958,7 @@ def analyze_match_data(
         "score": f"天辉 {radiant_score} : {dire_score} 夜魇",
         "user_team_side": user_team_side,
         "focus_side": focus_side_resolved,
+        "has_team_perspective": user_team_side is not None,
         "user_won": (
             (radiant_win if user_team_side == "radiant" else not radiant_win)
             if user_team_side is not None
@@ -2060,6 +2086,7 @@ def extract_report_part(report: Dict[str, Any], part: str) -> Dict[str, Any]:
         "patch_str",
         "mode_str",
         "start_time",
+        "start_time_str",
         "duration_str",
         "duration_min",
         "is_parsed",
@@ -2070,6 +2097,7 @@ def extract_report_part(report: Dict[str, Any], part: str) -> Dict[str, Any]:
         "score",
         "user_team_side",
         "focus_side",
+        "has_team_perspective",
         "user_won",
         "stale",
     )
@@ -2089,7 +2117,6 @@ def extract_report_part(report: Dict[str, Any], part: str) -> Dict[str, Any]:
             "benchmarks_list",
             "killed_by_breakdown",
             "kills_breakdown",
-            "phase_telemetry",
             "active_item_uses",
             "key_item_timings",
             "key_item_timings_rich",
