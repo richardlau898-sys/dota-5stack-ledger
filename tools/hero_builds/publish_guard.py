@@ -6,7 +6,8 @@ Refuses (exit 1, reason on stdout) when
   (the match cache was lost or evicted, and a 450-match bundle would replace a 16,000-match one);
 - it is a new patch and the new bundle has fewer than --min-new-patch matches
   (keep showing the previous patch, clearly labelled, until the new one has enough games).
-Exit 0 means publish. A missing or unreadable published bundle always allows publishing.
+Exit 0 means publish. A missing or unreadable published bundle (half-downloaded, corrupt, not
+gzip, not JSON) always allows publishing; an unreadable new bundle never does.
 
 Usage: python3 publish_guard.py --published OLD.json.gz --candidate NEW.json.gz
 """
@@ -14,17 +15,25 @@ import argparse
 import gzip
 import json
 import sys
+import zlib
 
 MIN_SAME_PATCH_SHARE = 0.5
 MIN_NEW_PATCH_MATCHES = 2000
 
 
+# Missing file / not gzip (OSError), cut-off download (EOFError), corrupt deflate data (zlib.error),
+# bad JSON or text (ValueError, incl. JSONDecodeError and UnicodeDecodeError), wrong shape.
+UNREADABLE = (OSError, EOFError, zlib.error, json.JSONDecodeError, ValueError, KeyError, TypeError)
+
+
 def read_index(path):
+    """The bundle's index, or None when the file is missing or can't be read."""
     try:
         with gzip.open(path, "rt", encoding="utf-8") as fh:
-            return json.load(fh)["index"]
-    except (OSError, ValueError, KeyError, TypeError):
+            index = json.load(fh)["index"]
+    except UNREADABLE:
         return None
+    return index if isinstance(index, dict) else None
 
 
 def decide(published, candidate, min_new_patch=MIN_NEW_PATCH_MATCHES):
@@ -32,7 +41,7 @@ def decide(published, candidate, min_new_patch=MIN_NEW_PATCH_MATCHES):
     if not candidate or not candidate.get("matches"):
         return False, "new bundle is empty or unreadable"
     if not published:
-        return True, "nothing published yet"
+        return True, "nothing published yet (or the published bundle could not be read)"
     new_n, old_n = candidate["matches"], published.get("matches") or 0
     if candidate.get("patch_id") == published.get("patch_id"):
         if new_n < old_n * MIN_SAME_PATCH_SHARE:

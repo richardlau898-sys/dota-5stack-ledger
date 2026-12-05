@@ -634,6 +634,38 @@ class TestPublishGuard(unittest.TestCase):
             self.assertEqual(hb_guard.main(["--published", old, "--candidate", small]), 1)
             self.assertEqual(hb_guard.main(["--published", os.path.join(tmp, "missing.gz"), "--candidate", small]), 0)
 
+    def test_truncated_or_corrupt_published_bundle_means_publish(self):
+        # 下载到一半（EOFError）或内容损坏（zlib.error）的已发布数据包按「读不了」处理，按规则照常发布；
+        # 原来直接抛异常、退出码 1，工作流把它当成「不发布」。
+        with tempfile.TemporaryDirectory() as tmp:
+            def write(name, data):
+                p = os.path.join(tmp, name)
+                with open(p, "wb") as fh:
+                    fh.write(data)
+                return p
+            raw = gzip.compress(json.dumps({"index": {"patch_id": 61, "matches": 16200},
+                                            "heroes": {"1": {"x": "y" * 50000}}}).encode("utf-8"))
+            new = write("new.json.gz", gzip.compress(json.dumps({"index": {"patch_id": 61, "matches": 16650}, "heroes": {}}).encode("utf-8")))
+            cases = {
+                "truncated": raw[: len(raw) // 2],          # EOFError
+                "corrupt": raw[:10] + b"\xff" * 64,         # zlib.error: invalid block type
+                "not gzip": b"<html>rate limited</html>",   # OSError (BadGzipFile)
+                "bad json": gzip.compress(b"{\"index\": "), # ValueError (JSONDecodeError)
+                "not utf-8": gzip.compress(b"\xff\xfe"),    # ValueError (UnicodeDecodeError)
+                "no index": gzip.compress(b"[1, 2]"),       # TypeError
+                "empty": b"",                                # EOFError
+            }
+            for name, data in cases.items():
+                published = write("published.json.gz", data)
+                self.assertIsNone(hb_guard.read_index(published), name)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = hb_guard.main(["--published", published, "--candidate", new])
+                self.assertEqual(code, 0, name)
+                self.assertTrue(out.getvalue().startswith("publish: nothing published yet"), (name, out.getvalue()))
+            # 新数据包本身读不了时不发布
+            self.assertEqual(hb_guard.main(["--published", new, "--candidate", write("bad.json.gz", raw[:40])]), 1)
+
 
 class TestHeroesPageScript(unittest.TestCase):
     def setUp(self):
