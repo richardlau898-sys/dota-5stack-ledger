@@ -5,7 +5,8 @@ T4-8 · 有 AI 判词时，放弃比赛的玩家仍然不分锅 回归测试（T
 判词是按这场比赛的 slot/位置构造的夜魇判词，给放弃者 40%、其余四人各 15%（真实判词也会给放弃者分锅）。
 1. 引擎：其余四人的 blame_share_pct 按 100% 重新分配（各 25%），放弃者为 None。
 2. 前端 getCanonicalSideRanking：放弃者不排在分锅第一（败局卡片的「头号」取 sortedByBlame[0]），
-   分锅为空；其余四人合计 100%。关键数字表的分锅列同样处理。
+   分锅为空；其余四人合计 100%。关键数字表、选手卡片、海报的分锅都取同一份值（getCanonicalBlameShare），
+   放弃者的选手卡片写「中途放弃比赛」，不显示判词给他的 40%。
 3. 总账：reports/raw_9046276667.json 把 Paphets 改成 leaver_status=3，带判词（判词给他 40%）和不带判词时，
    他这局都不计入场均分锅（只有这一局，场均分锅为 None），其余队友场均分锅合计 100%。
 """
@@ -93,6 +94,26 @@ process.stdout.write(JSON.stringify({
         self.assertAlmostEqual(sum(v for k, v in blame_map.items() if k != LEAVER_SLOT), 100.0, delta=0.3)
         # 放弃者仍有复盘卡片，排在最后
         self.assertEqual([s for s, _ in out["sortedByBlame"]][-1], LEAVER_SLOT)
+
+        # 选手卡片、海报等其它显示分锅的地方取同一份值
+        cards = eval_app_js_in_node(self.rep, r"""
+sandbox.__state.currentReport = rep;
+const dire = rep.dire_pos_1_to_5;
+process.stdout.write(JSON.stringify(dire.map((p) => [
+  p.player_slot,
+  sandbox.getCanonicalBlameShare(p, rep),
+  sandbox.renderSingleForensicCard(p, { grokPlayer: null, isTopCulprit: false, isMvp: false }),
+])));
+""")
+        for slot, share, card_html in cards:
+            with self.subTest(slot=slot):
+                if slot == LEAVER_SLOT:
+                    self.assertIsNone(share)
+                    self.assertIn("中途放弃比赛", card_html)
+                    self.assertNotIn("40.0%", card_html)
+                else:
+                    self.assertEqual(share, 25)
+                    self.assertIn("25.0%", card_html)
 
         rendered = render_report_in_node(copy.deepcopy(self.rep))
         self.assertIsNone(rendered["thrown"], rendered["thrown"])
