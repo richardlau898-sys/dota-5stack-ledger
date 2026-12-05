@@ -2555,6 +2555,21 @@ def build_deep_replay_forensics(
                         if bk in bkey:
                             b_label = bzh
                             break
+                    if bkey.endswith("_fort") and obj.get("unit") == "dota_unknown":
+                        # 遗迹击毁者是 dota_unknown：这一方放弃比赛，遗迹不是被推掉的
+                        c_str = f"{fmt_mmss(ot)} {lost_side_zh}放弃比赛【遗迹被判定摧毁】"
+                        consequence_items.append(c_str)
+                        script_events.append({
+                            "time_sec": ot,
+                            "time_str": fmt_mmss(ot),
+                            "rel_str": rel_tag,
+                            "event_type": "consequence",
+                            "badge": "🏳️ 放弃比赛",
+                            "tone": "consequence",
+                            "headline": c_str,
+                            "detail": f"{lost_side_zh}在这波团战后放弃比赛，遗迹不是被推掉的",
+                        })
+                        continue
                     c_str = f"{fmt_mmss(ot)} {lost_side_zh}痛失【{b_label}】"
                     consequence_items.append(c_str)
                     script_events.append({
@@ -2598,12 +2613,20 @@ def build_deep_replay_forensics(
 
             enemy_throne_fell = any(f"{o_zh}痛失【遗迹主基地】" in c for c in consequence_items)
             own_throne_fell = any(f"{s_zh}痛失【遗迹主基地】" in c for c in consequence_items)
+            enemy_forfeit = any(f"{o_zh}放弃比赛【" in c for c in consequence_items)
+            own_forfeit = any(f"{s_zh}放弃比赛【" in c for c in consequence_items)
             enemy_rax_fell = any(f"{o_zh}痛失" in c and ("兵营" in c or "高地塔" in c) for c in consequence_items)
             own_rax_fell = any(f"{s_zh}痛失" in c and ("兵营" in c or "高地塔" in c) for c in consequence_items)
 
             if enemy_throne_fell:
                 badge = f"👑 终局拆家决胜团 · {own_kills}换{own_deaths} 强拆敌方遗迹获胜"
                 tone = "praise"
+            elif enemy_forfeit:
+                badge = f"🏳️ 终局决胜团 · {own_kills}换{own_deaths} 对方随后放弃比赛"
+                tone = "praise"
+            elif own_forfeit:
+                badge = f"🏳️ 终局团战失利 · {own_kills}换{own_deaths} 本方随后放弃比赛"
+                tone = "roast"
             elif own_throne_fell:
                 badge = f"💀 终局防线崩盘 · {own_kills}换{own_deaths} 基地遗迹告破"
                 tone = "roast"

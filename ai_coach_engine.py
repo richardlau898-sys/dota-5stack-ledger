@@ -2049,7 +2049,10 @@ def build_four_stage_narrative(
             dire_in_lane = [p for p in dire_players if p.get("raw_lane") == lane_id]
             if not rad_in_lane and not dire_in_lane:
                 continue
-            rad_g10 = sum((p.get("laning_10m") or {}).get("gold10") or 0 for p in rad_in_lane)
+            if any((p.get("laning_10m") or {}).get("gold10") is None for p in rad_in_lane + dire_in_lane):
+                # 数据没到第 10 分钟（例如 10 分钟内结束的短局）：不写这一路的 10 分钟对账
+                continue
+            rad_g10 =sum((p.get("laning_10m") or {}).get("gold10") or 0 for p in rad_in_lane)
             dire_g10 = sum((p.get("laning_10m") or {}).get("gold10") or 0 for p in dire_in_lane)
             diff = rad_g10 - dire_g10
             if abs(diff) <= 450:
