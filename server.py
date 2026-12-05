@@ -201,7 +201,9 @@ def _latest_analyzed_match_id(recent: list, squad_ledger: Any) -> Optional[int]:
     ids = [int(m["match_id"]) for m in recent if m.get("is_analyzed") and str(m.get("match_id") or "").isdigit()]
     if isinstance(squad_ledger, dict):
         for m in squad_ledger.get("analyzed_matches") or []:
-            mid = (m or {}).get("match_id")
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("match_id")
             if str(mid or "").isdigit():
                 ids.append(int(mid))
     return max(ids) if ids else None

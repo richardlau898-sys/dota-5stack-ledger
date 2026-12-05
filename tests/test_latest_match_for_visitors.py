@@ -98,6 +98,9 @@ class TestLatestMatchForVisitors(unittest.TestCase):
         self.assertEqual(server._latest_analyzed_match_id(recent, ledger), 9083213997)
         self.assertEqual(server._latest_analyzed_match_id(recent, {}), 9080302651)
         self.assertIsNone(server._latest_analyzed_match_id([{"match_id": 1, "is_analyzed": False}], None))
+        # 缓存的总账坏了（条目不是字典）时跳过坏条目，不让 /api/init 报 500
+        broken = {"analyzed_matches": ["9083213997", None, 7, {"match_id": 9081000000}]}
+        self.assertEqual(server._latest_analyzed_match_id(recent, broken), 9081000000)
 
     def test_init_returns_the_newest_analyzed_match(self):
         recent = [{"match_id": 9080302651, "is_analyzed": True, "won": True}]
