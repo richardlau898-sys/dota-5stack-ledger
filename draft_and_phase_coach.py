@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from ai_coach_engine import coaching_side, find_coaching_entry
 from dota_constants_zh import ACTIVE_SAVE_ITEMS_ZH, HEROES_ZH, get_held_active_save_items
 from hero_profiles_126 import (
     HERO_PROFILES_126,
@@ -2839,6 +2840,9 @@ def build_squad_history_ledger(
             has_main_dire = any(
                 r.get("side") == "dire" and r.get("account_id") == main_aid for r in m_rows
             )
+            if not (has_main_rad or has_main_dire or rad_roster_cnt or dire_roster_cnt):
+                # 场上没有花名册成员，没有本方视角，不计入总账
+                continue
             if has_main_rad and not has_main_dire:
                 f_side_c = "radiant"
             elif has_main_dire and not has_main_rad:
@@ -2890,6 +2894,7 @@ def build_squad_history_ledger(
                 "duration_min": dur_min_c,
                 "duration_str": dur_str_c,
                 "score": f"{rad_kills}:{dire_kills}",
+                "user_team_side": f_side_c,
                 "focus_side": f_side_c,
                 "radiant_win": won_c if f_side_c == "radiant" else (not won_c),
                 "is_parsed": True,
@@ -2905,6 +2910,9 @@ def build_squad_history_ledger(
             mid = rep.get("match_id")
             if not mid:
                 continue
+            if rep.get("user_team_side") not in ("radiant", "dire"):
+                # 没有本方视角（场上没有花名册成员）：不计入总账、胜负和时长/连打统计
+                continue
             loaded_reports_for_growth.append(rep)
             f_side = rep.get("focus_side") or "dire"
             own_list = rep.get("radiant_pos_1_to_5") if f_side == "radiant" else rep.get("dire_pos_1_to_5")
@@ -2915,22 +2923,28 @@ def build_squad_history_ledger(
                 f_side == "dire" and not bool(rep.get("radiant_win"))
             )
             gc = rep.get("grok_coaching") if isinstance(rep.get("grok_coaching"), dict) else {}
+            # 判词属于对方阵营时不用
+            if coaching_side(gc) not in (None, f_side):
+                gc = {}
             gc_players = gc.get("players") if isinstance(gc.get("players"), list) else []
-            grok_by_pos = {int(gp.get("pos") or 0): gp for gp in gc_players if isinstance(gp, dict) and gp.get("pos")}
+
+            def _grok_entry(pl: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                return find_coaching_entry(gc_players, pl.get("player_slot"), pl.get("pos"), pl.get("hero_short_zh"))
 
             def _eff_score(pl: Dict[str, Any]) -> float:
-                gp = grok_by_pos.get(int(pl.get("pos") or 0))
+                gp = _grok_entry(pl)
                 if gp and gp.get("grok_score") is not None:
                     return float(gp["grok_score"])
                 raw_r = float(pl.get("rating_score_100") or pl.get("rating_score") or 60.0)
                 return raw_r * 10.0 if raw_r <= 10.5 else raw_r
 
             def _eff_share(pl: Dict[str, Any]) -> float:
-                gp = grok_by_pos.get(int(pl.get("pos") or 0))
+                gp = _grok_entry(pl)
                 if gp and gp.get("grok_share_pct") is not None:
                     return float(gp["grok_share_pct"])
                 return float((pl.get("contrib_share_pct") if won else pl.get("blame_share_pct")) or 20.0)
 
+            blame_candidates = [x for x in own_list if not x.get("abandoned")]
             if won:
                 sorted_contrib = sorted(
                     own_list,
@@ -2941,8 +2955,9 @@ def build_squad_history_ledger(
                 runner_up_p = sorted_contrib[1] if len(sorted_contrib) > 1 else mvp_p
                 culprit_p = sorted_contrib[-1] if sorted_contrib else own_list[0]
             else:
+                # 放弃比赛的成员不参与分锅，不会被记为头号战犯
                 sorted_blame = sorted(
-                    own_list,
+                    blame_candidates or own_list,
                     key=lambda x: (_eff_share(x), -_eff_score(x)),
                     reverse=True,
                 )
@@ -2957,7 +2972,9 @@ def build_squad_history_ledger(
 
             is_parsed_rep = bool(rep.get("is_parsed"))
             mvp_rep_obj = rep.get("mvp") or {}
-            match_no_clear = bool((not is_parsed_rep) or won or mvp_rep_obj.get("no_clear_culprit"))
+            match_no_clear = bool(
+                (not is_parsed_rep) or won or mvp_rep_obj.get("no_clear_culprit") or not blame_candidates
+            )
             me_p = next(
                 (
                     x
@@ -3104,7 +3121,7 @@ def build_squad_history_ledger(
                 st["games"] += 1
                 p_sc100 = _eff_score(p)
                 p_sh = _eff_share(p)
-                gp_cur = grok_by_pos.get(pos_p) or {}
+                gp_cur = _grok_entry(p) or {}
                 if won:
                     st["wins"] += 1
                     st["total_contrib_pct"] += p_sh

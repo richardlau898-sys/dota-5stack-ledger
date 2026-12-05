@@ -1475,16 +1475,22 @@ def assign_team_blame_percentages(team_players: List[Dict[str, Any]], is_parsed:
     1) 100% 败局分锅占比 (blame_share_pct) —— 未解析比赛不计算分锅 (设为 None)
     2) 100% 胜局贡献占比 (contrib_share_pct) 与功勋头衔 (contrib_tier)
     """
-    has_blame = bool(is_parsed) and any(p.get("raw_blame_points") is not None for p in team_players)
+    # 放弃比赛的玩家不参与分锅，分锅只在其余队友之间分
+    blame_pool = [p for p in team_players if not p.get("abandoned")]
+    for p in team_players:
+        if p.get("abandoned"):
+            p["blame_share_pct"] = None
+            p["blame_rank"] = None
+    has_blame = bool(is_parsed) and any(p.get("raw_blame_points") is not None for p in blame_pool)
     if has_blame:
-        total_blame = sum(float(p.get("raw_blame_points") or 10.0) for p in team_players) or 1.0
-        for p in team_players:
+        total_blame = sum(float(p.get("raw_blame_points") or 10.0) for p in blame_pool) or 1.0
+        for p in blame_pool:
             share = round(float(p.get("raw_blame_points") or 10.0) / total_blame * 100.0, 1)
             p["blame_share_pct"] = share
 
-        if team_players:
-            diff = round(100.0 - sum(p["blame_share_pct"] for p in team_players), 1)
-            max_p = max(team_players, key=lambda x: x["blame_share_pct"])
+        if blame_pool:
+            diff = round(100.0 - sum(p["blame_share_pct"] for p in blame_pool), 1)
+            max_p = max(blame_pool, key=lambda x: x["blame_share_pct"])
             max_p["blame_share_pct"] = round(max_p["blame_share_pct"] + diff, 1)
     else:
         for p in team_players:
@@ -1519,6 +1525,60 @@ def assign_team_blame_percentages(team_players: List[Dict[str, Any]], is_parsed:
 BLAME_CULPRIT_THRESHOLD = 45.0
 
 
+def coaching_side(grok_coaching: Any) -> Optional[str]:
+    """判词属于哪一方：先读 side 字段；旧文件没有 side 时按选手 slot 判断（<128 天辉，>=128 夜魇）。判断不了返回 None。"""
+    if not isinstance(grok_coaching, dict):
+        return None
+    side = grok_coaching.get("side")
+    if side in ("radiant", "dire"):
+        return side
+    slots = []
+    for gp in grok_coaching.get("players") or []:
+        if not isinstance(gp, dict) or gp.get("slot") is None or isinstance(gp.get("slot"), bool):
+            continue
+        try:
+            slots.append(int(gp["slot"]))
+        except (TypeError, ValueError):
+            continue
+    if slots and all(s < 128 for s in slots):
+        return "radiant"
+    if slots and all(s >= 128 for s in slots):
+        return "dire"
+    return None
+
+
+def find_coaching_entry(
+    grok_players: Any,
+    slot: Any = None,
+    pos: Any = None,
+    hero: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """在判词选手列表里找某名玩家：先在全部条目里按 slot 找；没有任何条目是这个 slot 时，才按位置、再按英雄找。"""
+    if not isinstance(grok_players, list):
+        return None
+    entries = [gp for gp in grok_players if isinstance(gp, dict)]
+
+    def _same_int(a: Any, b: Any) -> bool:
+        if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
+            return False
+        try:
+            return int(a) == int(b)
+        except (TypeError, ValueError):
+            return False
+
+    for gp in entries:
+        if _same_int(gp.get("slot"), slot):
+            return gp
+    for gp in entries:
+        if _same_int(gp.get("pos"), pos):
+            return gp
+    if hero:
+        for gp in entries:
+            if gp.get("hero") == hero:
+                return gp
+    return None
+
+
 def select_match_mvp_and_culprit(
     radiant_players: List[Dict[str, Any]],
     dire_players: List[Dict[str, Any]],
@@ -1539,7 +1599,7 @@ def select_match_mvp_and_culprit(
         bool(all_ps)
         and all(p.get("raw_blame_points") is None and p.get("blame_share_pct") is None for p in all_ps)
     )
-    grok_side = (grok_coaching or {}).get("side") if isinstance(grok_coaching, dict) else None
+    grok_side = coaching_side(grok_coaching)
     grok_players = (grok_coaching or {}).get("players") if isinstance(grok_coaching, dict) else None
 
     def _find_grok_entry(p: Dict[str, Any], side_key: str) -> Optional[Dict[str, Any]]:
@@ -1547,19 +1607,7 @@ def select_match_mvp_and_culprit(
             return None
         if grok_side and grok_side != side_key:
             return None
-        slot = p.get("player_slot")
-        pos = p.get("pos")
-        h_short = p.get("hero_short_zh")
-        for gp in grok_players:
-            if not isinstance(gp, dict):
-                continue
-            if slot is not None and gp.get("slot") is not None and int(gp.get("slot")) == int(slot):
-                return gp
-            if pos is not None and gp.get("pos") is not None and int(gp.get("pos")) == int(pos):
-                return gp
-            if h_short and gp.get("hero") == h_short:
-                return gp
-        return None
+        return find_coaching_entry(grok_players, p.get("player_slot"), p.get("pos"), p.get("hero_short_zh"))
 
     rankings_by_side: Dict[str, Dict[str, Any]] = {}
     for side_key, team_players, side_won in (
@@ -1577,7 +1625,7 @@ def select_match_mvp_and_culprit(
             if gp and gp.get("grok_share_pct") is not None and float(gp.get("grok_share_pct") or 0) > 0:
                 if side_won:
                     p["contrib_share_pct"] = round(float(gp["grok_share_pct"]), 1)
-                elif not unparsed:
+                elif not unparsed and not p.get("abandoned"):
                     p["blame_share_pct"] = round(float(gp["grok_share_pct"]), 1)
 
         if side_won:
@@ -1618,8 +1666,9 @@ def select_match_mvp_and_culprit(
                 "blame_order_slots": [],
             }
         else:
+            # 放弃比赛的玩家不进分锅排名，也不会被选为头号战犯
             by_blame = sorted(
-                team_players,
+                [p for p in team_players if not p.get("abandoned")],
                 key=lambda x: (
                     float(x.get("blame_share_pct") or 0),
                     -int(x.get("score_100") or 0),
@@ -1629,7 +1678,7 @@ def select_match_mvp_and_culprit(
             for idx, p in enumerate(by_blame, start=1):
                 p["blame_rank"] = idx
             b_slots = [int(p["player_slot"]) for p in by_blame]
-            side_max_blame = max((float(p.get("raw_blame_points") or 0.0) for p in team_players), default=0.0)
+            side_max_blame = max((float(p.get("raw_blame_points") or 0.0) for p in by_blame), default=0.0)
             side_no_clear = bool(side_won or side_max_blame < BLAME_CULPRIT_THRESHOLD)
             rankings_by_side[side_key] = {
                 "no_clear_culprit": side_no_clear,
@@ -1689,7 +1738,9 @@ def select_match_mvp_and_culprit(
         culprit_label = "未解析比赛不计责任占比"
         culprit_verdict = "本局录像未解析，不计算责任占比（需要先解析录像）。"
     else:
-        max_blame_pts = max((float(p.get("raw_blame_points") or 0.0) for p in focus_team), default=0.0)
+        max_blame_pts = max(
+            (float(p.get("raw_blame_points") or 0.0) for p in focus_team if not p.get("abandoned")), default=0.0
+        )
         no_clear_culprit = bool(focus_won or max_blame_pts < BLAME_CULPRIT_THRESHOLD)
         culprit_label = "无明显责任人" if no_clear_culprit else "主要问题焦点"
         if focus_won:
@@ -1913,6 +1964,58 @@ def select_match_mvp_and_culprit(
     }
 
 
+# OpenDota leaver_status：0 正常，1 掉线后正常离开；>= 2 为掉线过久、放弃比赛、挂机或未连接
+ABANDON_LEAVER_STATUS_MIN = 2
+
+
+def is_abandoned_player(raw_player: Dict[str, Any]) -> bool:
+    """该玩家是否放弃了比赛（leaver_status >= 2）"""
+    status = raw_player.get("leaver_status") if isinstance(raw_player, dict) else None
+    return isinstance(status, int) and not isinstance(status, bool) and status >= ABANDON_LEAVER_STATUS_MIN
+
+
+def forfeit_side(match: Dict[str, Any]) -> Optional[str]:
+    """遗迹的击毁者记录为 dota_unknown 时，比赛是一方放弃后结束的；返回遗迹被判毁的一方，否则 None"""
+    for obj in match.get("objectives") or []:
+        if not isinstance(obj, dict) or obj.get("type") != "building_kill":
+            continue
+        key = str(obj.get("key") or "")
+        if key.endswith("_fort") and obj.get("unit") == "dota_unknown":
+            if "goodguys" in key:
+                return "radiant"
+            if "badguys" in key:
+                return "dire"
+    return None
+
+
+def build_match_ending_text(match: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """结局一句话（不带句号）和它用到的数据字段。有人放弃比赛时不写「推平遗迹」。"""
+    radiant_win = bool(match.get("radiant_win"))
+    duration_min = round((match.get("duration") or 0) / 60.0, 1)
+    winner_zh = "天辉" if radiant_win else "夜魇"
+    f_side = forfeit_side(match)
+    if f_side:
+        loser_zh = "天辉" if f_side == "radiant" else "夜魇"
+        return (
+            f"{loser_zh}放弃比赛，{winner_zh}在 {duration_min} 分钟获胜（遗迹不是被推掉的）",
+            ["objectives", "radiant_win", "duration"],
+        )
+    abandon_sides = []
+    for side_key, side_zh in (("radiant", "天辉"), ("dire", "夜魇")):
+        if any(
+            is_abandoned_player(p)
+            and (("radiant" if int(p.get("player_slot") or 0) < 128 else "dire") == side_key)
+            for p in match.get("players") or []
+        ):
+            abandon_sides.append(side_zh)
+    if abandon_sides:
+        return (
+            f"最终{winner_zh}在 {duration_min} 分钟获胜，{'、'.join(abandon_sides)}有玩家中途放弃比赛",
+            ["players[].leaver_status", "radiant_win", "duration"],
+        )
+    return f"最终{winner_zh}在 {duration_min} 分钟推平遗迹终结比赛", ["radiant_win", "duration"]
+
+
 def build_four_stage_narrative(
     match: Dict[str, Any],
     radiant_players: List[Dict[str, Any]],
@@ -1988,17 +2091,20 @@ def build_four_stage_narrative(
             killer = "天辉" if obj.get("team") == 2 else "夜魇"
             roshan_events.append(f"{t_str} {killer}控盾")
 
-    g10_adv = gold_adv[10] if len(gold_adv) > 10 else 0
-    g10_str = (
-        f"10分钟对线期结束，{'天辉' if g10_adv >= 0 else '夜魇'}整体经济领先 {abs(g10_adv):,} 金。"
-        if gold_adv
-        else "双方完成前10分钟对线期博弈。"
-    )
+    # 只有经济曲线到了第 10 分钟才写 10 分钟经济差
+    if len(gold_adv) > 10:
+        g10_adv = gold_adv[10]
+        g10_str = f"10分钟对线期结束，{'天辉' if g10_adv >= 0 else '夜魇'}整体经济领先 {abs(g10_adv):,} 金。"
+    elif gold_adv:
+        g10_str = ""
+    else:
+        g10_str = "双方完成前10分钟对线期博弈。"
     courier_str = ""
     if rad_couriers_lost or dire_couriers_lost:
         courier_str = f" 对线与前中期信使击杀：天辉阵亡 {rad_couriers_lost} 只信使，夜魇阵亡 {dire_couriers_lost} 只信使。"
 
     is_parsed = bool(match.get("version"))
+    ending_text, ending_fields = build_match_ending_text(match)
     if not is_parsed:
         my_team = radiant_players if user_team_side == "radiant" else (dire_players if user_team_side == "dire" else dire_players)
         enemy_team = dire_players if my_team is radiant_players else radiant_players
@@ -2019,9 +2125,9 @@ def build_four_stage_narrative(
             },
             {
                 "title": "25分钟至终局 决胜团战与肉山高地博弈",
-                "content": f"最终{'天辉' if radiant_win else '夜魇'}在 {duration_min} 分钟推平遗迹终结比赛（团战与肉山细节需要先解析录像）。",
+                "content": f"{ending_text}（团战与肉山细节需要先解析录像）。",
                 "evidence": "measured",
-                "source_fields": ["radiant_win", "duration", "version"],
+                "source_fields": ending_fields + ["version"],
             },
             {
                 "title": "全局五人硬实力与团队执行力对比",
@@ -2055,13 +2161,19 @@ def build_four_stage_narrative(
             for lm in lane_matchups
         ) + "。"
 
-    g20_adv = gold_adv[min(20, len(gold_adv) - 1)] if len(gold_adv) > 12 else 0
-    g25_adv = gold_adv[min(25, len(gold_adv) - 1)] if len(gold_adv) > 15 else g20_adv
+    # 只有经济曲线到了第 20 / 25 分钟才写对应时间点，短局不写
+    gold_checkpoints: List[str] = []
+    if len(gold_adv) > 20:
+        g20_adv = gold_adv[20]
+        gold_checkpoints.append(f"20分钟时{'天辉' if g20_adv >= 0 else '夜魇'}经济领先 {abs(g20_adv):,} 金")
+    if len(gold_adv) > 25:
+        g25_adv = gold_adv[25]
+        gold_checkpoints.append(f"25分钟时{'天辉' if g25_adv >= 0 else '夜魇'}领先 {abs(g25_adv):,} 金")
+    gold_checkpoint_str = ("，".join(gold_checkpoints) + "。") if gold_checkpoints else ""
     rad_smokes = sum(p.get("smokes_bought", 0) for p in radiant_players)
     dire_smokes = sum(p.get("smokes_bought", 0) for p in dire_players)
     stage2 = (
-        f"20分钟时{'天辉' if g20_adv >= 0 else '夜魇'}经济领先 {abs(g20_adv):,} 金，"
-        f"25分钟时{'天辉' if g25_adv >= 0 else '夜魇'}领先 {abs(g25_adv):,} 金。"
+        f"{gold_checkpoint_str}"
         f"全场天辉总计买雾 {rad_smokes} 次，夜魇买雾 {dire_smokes} 次。"
         f"中期谁出现 15 分钟以上的装备真空期、谁拖到30分钟后才摸出 BKB，在下方 1~5 号位时间轴与按键取证中一目了然。"
     )
@@ -2075,7 +2187,7 @@ def build_four_stage_narrative(
     comeback_str = (
         "本局出现超过 5,000 经济的逆转翻盘：优势方中期上高/抓人接连失误送出大波经验钱，劣势方核心顶住压力完成翻盘！"
         if is_comeback_nar
-        else f"最终{'天辉' if radiant_win else '夜魇'}在 {duration_min} 分钟推平遗迹终结比赛。"
+        else f"{ending_text}。"
     )
     stage3 = f"{tf_str}{rosh_str}{comeback_str}"
 
@@ -2084,24 +2196,41 @@ def build_four_stage_narrative(
     my_side_zh = "天辉" if my_team is radiant_players else "夜魇"
     my_wards = sum((p.get("obs_placed") or 0) + (p.get("sen_placed") or 0) for p in my_team)
     en_wards = sum((p.get("obs_placed") or 0) + (p.get("sen_placed") or 0) for p in enemy_team)
-    my_stuns = sum(p.get("stuns_sec", 0) for p in my_team)
-    en_stuns = sum(p.get("stuns_sec", 0) for p in enemy_team)
+    def _team_total(team: List[Dict[str, Any]], key: str) -> Optional[float]:
+        # 有人这项为 null 时整队合计算不出来，返回 None，不按 0 计
+        vals = [p.get(key) for p in team]
+        if not vals or any(v is None for v in vals):
+            return None
+        return sum(vals)
+
+    my_stuns = _team_total(my_team, "stuns_sec")
+    en_stuns = _team_total(enemy_team, "stuns_sec")
     my_tdmg = sum(p.get("tower_damage", 0) for p in my_team)
     en_tdmg = sum(p.get("tower_damage", 0) for p in enemy_team)
-    my_dead = sum(p.get("dead_seconds", 0) for p in my_team)
-    en_dead = sum(p.get("dead_seconds", 0) for p in enemy_team)
+    my_dead = _team_total(my_team, "dead_seconds")
+    en_dead = _team_total(enemy_team, "dead_seconds")
+    stuns_str = (
+        f"{my_stuns:.1f}秒 vs 敌方 {en_stuns:.1f}秒"
+        if my_stuns is not None and en_stuns is not None
+        else "无数据"
+    )
+    dead_str = (
+        f"{int(my_dead)//60}分{int(my_dead)%60:02d}秒 vs 敌方 {int(en_dead)//60}分{int(en_dead)%60:02d}秒"
+        if my_dead is not None and en_dead is not None
+        else "无数据"
+    )
 
     stage4 = (
         f"主视角（{my_side_zh}）车队全局数据对比："
-        f"① 控制时长：{my_stuns:.1f}秒 vs 敌方 {en_stuns:.1f}秒；"
+        f"① 控制时长：{stuns_str}；"
         f"② 视野与开雾：插眼 {my_wards}颗（开雾 {sum(p.get('smokes_bought',0) for p in my_team)}次） vs 敌方插眼 {en_wards}颗（开雾 {sum(p.get('smokes_bought',0) for p in enemy_team)}次）；"
         f"③ 建筑伤害：{my_tdmg:,} vs 敌方 {en_tdmg:,}；"
-        f"④ 全队泉水读秒总时长：{my_dead//60}分{my_dead%60:02d}秒 vs 敌方 {en_dead//60}分{en_dead%60:02d}秒。"
+        f"④ 全队泉水读秒总时长：{dead_str}。"
     )
 
     stage1_sf = ["radiant_gold_adv", "objectives", "players[].lane", "players[].lh_t", "players[].gold_t"]
     stage3_ev = "inferred" if is_comeback_nar else "measured"
-    stage3_sf = ["teamfights", "objectives", "radiant_win", "duration"]
+    stage3_sf = ["teamfights", "objectives"] + [f for f in ending_fields if f != "objectives"]
     parsed_stages: List[Dict[str, Any]] = [
         {"title": "0–10分钟 对线期三路对账", "content": stage1, "evidence": "measured", "source_fields": stage1_sf},
         {"title": "10–25分钟 中期节奏与装备真空取证", "content": stage2, "evidence": "inferred"},

@@ -410,6 +410,11 @@ function findGrokPlayerEntry(p, report = state.currentReport) {
   if (grokSide && p.side && p.side !== grokSide && p.side !== (grokSide === "radiant" ? "天辉" : "夜魇")) {
     return null;
   }
+  // 先按 slot 对人；没有任何条目是这个 slot 时才按位置/英雄找（引擎位置和判词位置可能不同）
+  const bySlot = grokPlayers.find(
+    (gp) => gp && gp.slot !== undefined && gp.slot !== null && Number(gp.slot) === Number(p.player_slot)
+  );
+  if (bySlot) return bySlot;
   const heroShort = String(p.hero_short_zh || p.hero_name || "");
   return (
     grokPlayers.find(
@@ -420,7 +425,6 @@ function findGrokPlayerEntry(p, report = state.currentReport) {
         (heroShort.includes(String(gp.hero)) || String(gp.hero).includes(heroShort))
     ) ||
     grokPlayers.find((gp) => gp && Number(gp.pos) === Number(p.pos)) ||
-    grokPlayers.find((gp) => gp && gp.slot !== undefined && Number(gp.slot) === Number(p.player_slot)) ||
     null
   );
 }

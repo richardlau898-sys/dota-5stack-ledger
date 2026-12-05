@@ -35,6 +35,7 @@ from ai_coach_engine import (
     call_llm_coach_review,
     call_llm_pregame_coach,
     call_nano_banana_poster_art,
+    coaching_side,
     get_llm_status_safe,
 )
 from cloud_store import (
@@ -432,6 +433,9 @@ def _hydrate_grok_from_caches(
             if cf.exists():
                 try:
                     c_data = json.loads(cf.read_text(encoding="utf-8"))
+                    # 文件里的阵营和本方不一致（例如只有对方的判词）时不用
+                    if coaching_side(c_data) not in (None, side):
+                        continue
                     if isinstance(c_data, dict) and isinstance(c_data.get("players"), list) and len(c_data["players"]) >= 5:
                         report["grok_coaching"] = c_data
                         if _has_complete_grok_coaching(c_data):
@@ -444,6 +448,8 @@ def _hydrate_grok_from_caches(
             cloud_rep = cloud_fetch_match_report(match_id, persist_tmp=False)
             if isinstance(cloud_rep, dict) and isinstance(cloud_rep.get("grok_coaching"), dict):
                 c_gc = cloud_rep["grok_coaching"]
+                if coaching_side(c_gc) not in (None, side):
+                    return report
                 if _has_complete_grok_coaching(c_gc) or not report.get("grok_coaching"):
                     report["grok_coaching"] = c_gc
         except Exception:
@@ -761,7 +767,10 @@ def get_or_build_match_report(
             if fallback_unparsed_rep:
                 return sanitize_report_mixed_english(fallback_unparsed_rep)
             if stale_cached_rep:
-                return sanitize_report_mixed_english(stale_cached_rep)
+                # 重算失败只能返回旧版本报告，和只读路径一样标 stale
+                stale_out = sanitize_report_mixed_english(stale_cached_rep)
+                stale_out["stale"] = True
+                return stale_out
             raise
 
     if not already_analyzed and raw_match and not match_has_roster_player(raw_match, roster, allow_anonymous=True):
